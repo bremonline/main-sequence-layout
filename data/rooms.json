@@ -2,6 +2,18 @@
   "game_version": "EA 0.1.x (Nov 2026)",
   "rooms": [
     {
+      "name": "Elevator",
+      "slug": "elevator",
+      "kind": "elevator",
+      "dimensions": [16, 16],
+      "buildable": "openings_only",
+      "opening_segments": [5, 6],
+      "source": "user statement 2026-12-01",
+      "source_version": "user confirmation 2026-12-01",
+      "confidence": "confirmed (NEW)",
+      "geometry_note": "One 16x16-tile room. Centered six-tile openings on all four sides; only the outermost edge tiles of those openings are buildable. Interior is unbuildable."
+    },
+    {
       "name": "Dock",
       "slug": "dock",
       "kind": "dock",
@@ -13,6 +25,64 @@
       "ports": [7, 8],
       "source": "user statement 2026-11-24",
       "confidence": "inferred"
+    },
+    {
+      "name": "Spaceport",
+      "slug": "spaceport",
+      "kind": "spaceport",
+      "dimensions": [16, 16],
+      "buildable": false,
+      "connection_side": "north",
+      "opening_segments": [5, 6],
+      "source": "user statement and geometry confirmation 2026-12-02",
+      "source_version": "user confirmation 2026-12-02",
+      "confidence": "confirmed (NEW)",
+      "geometry_note": "Dock-sized reservation and station entrance, no belt ports. Port-side dock spans the full 16-tile width; expansions extend this dock, not the ship area, to accommodate longer ships. Dock-like appearance with an extra crane; illustration is estimated."
+    },
+    {
+      "name": "Spaceport Expansion",
+      "slug": "spaceport-expansion",
+      "kind": "spaceport-expansion",
+      "dimensions": [8, 16],
+      "buildable": false,
+      "source": "user statement and geometry confirmation 2026-12-02",
+      "source_version": "user confirmation 2026-12-02",
+      "confidence": "confirmed (NEW)",
+      "geometry_note": "Half-block-wide reservation attaching only to either lateral side of a Spaceport, not to station rooms. Extends the port-side dock for longer ships, leaving the ship area clear. Rotates with the attachment orientation. No belt ports; illustration is estimated."
+    },
+    {
+      "name": "Mining Drones Mk1",
+      "slug": "mining-drones-mk-1",
+      "kind": "mining-drones",
+      "tier": 1,
+      "dimensions": [16, 16],
+      "buildable": false,
+      "body_width_tiles": 11,
+      "body_length_tiles": 12,
+      "connection_side": "north",
+      "opening_segments": [5, 6],
+      "ports": [7, 8],
+      "source": "user statement and reference image 2026-12-01",
+      "source_version": "user reference 2026-12-01",
+      "confidence": "inferred",
+      "geometry_note": "User approved the current dock footprint and attachment provisionally; two centered ports confirmed by user. Body dimensions and top-down details are visual estimates."
+    },
+    {
+      "name": "Mining Drones Mk2",
+      "slug": "mining-drones-mk-2",
+      "kind": "mining-drones",
+      "tier": 2,
+      "dimensions": [16, 16],
+      "buildable": false,
+      "body_width_tiles": 11,
+      "body_length_tiles": 14,
+      "connection_side": "north",
+      "opening_segments": [5, 6],
+      "ports": [7, 8],
+      "source": "user statement and reference image 2026-12-01",
+      "source_version": "user reference 2026-12-01",
+      "confidence": "inferred",
+      "geometry_note": "Same provisional placement reservation and ports as Mk1. Mk2 has a longer visible body per user; exact length and top-down details are visual estimates."
     },
     {
       "name": "Control Center",

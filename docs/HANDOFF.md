@@ -1,6 +1,6 @@
 # Main Sequence Layout Builder: project brief (for the coding agent)
 
-Goal: a static, GitHub Pages layout builder for the game Main Sequence (Early Access). Vanilla HTML/JS/canvas, no backend, no build step required. Layouts save to localStorage, export/import as JSON, and share via URL hash.
+Goal: a static, GitHub Pages layout builder for the game Main Sequence (Early Access). Vanilla HTML/JS/canvas, no backend, no build step required. Layouts export/import as JSON and share via URL hash (Save/Load to localStorage was removed).
 
 ## Source of truth: data/*.json
 - Every record has `source`, `source_version`, `confidence` (unverified | confirmed | confirmed (corrected) | confirmed (NEW)).
@@ -11,12 +11,31 @@ Goal: a static, GitHub Pages layout builder for the game Main Sequence (Early Ac
 - Grid unit = one tile. A Station 1x1 is 16x16 tiles including a 1-tile wall ring (14x14 floor). Station 2x2 is 32x32 (30x30 floor). Formula: 16n total, 16n-2 floor. Station 2x1 is probably 32x16 (inferred, unverified).
 - Edge layout of a 1x1: W | 4 floor | 6 opening | 4 floor | W. 2x2 edge: W|4|6|10|6|4|W. A 2x1 has openings only on its short sides.
 - Opening tiles are usable like floor: machines AND belts can sit on them. Only wall tiles are unbuildable.
+- Elevator 1x1 is a 16x16 room with six centered opening tiles on each of its
+  four outer edges. Only those 24 edge tiles are buildable; the shaft interior
+  is not. Geometry is user-confirmed (2026-12-01), in data/rooms.json.
 - Docks and mining ports are separate 8x12 buildings that attach to an opening from outside, touching (not occupying) the opening tiles; they face into the station and are unbuildable.
-- Machine footprints (tiles): Assembler 5x5, Reactor 6x6, Refinery 3x3, Container (small) 2x2, Large Container 4x4, Materials Research 3x3, Computational Research 3x3, Splitter Mk. 1 1x1, Belt Balancer Mk. 1 2x1. Others still null.
+- Mining Drones Mk1/Mk2 are implemented as external unbuildable rooms with the
+  current dock's 16x16 reservation and north-side attachment (user-approved
+  provisional geometry, 2026-12-01), with two centered ports at [7,8].
+  The top-down illustration is estimated from the user's screenshot; Mk2 has a
+  longer visible hull (14 vs 12 tiles), not a larger collision reservation.
+  Records live in data/rooms.json with inferred confidence. Rates are unknown.
+  Dock-style port handling is shared by rooms with a `ports` array.
+- Spaceport is a 16x16 unbuildable dock-like room with an extra crane, a north
+  station entrance and no belt ports. Spaceport Expansion is 8x16 and attaches
+  only to either lateral side of a Spaceport, not to stations or other expansions.
+  Dimensions and attachment are user-confirmed (2026-12-02); artwork is estimated.
+  The port-side dock spans the full 16-tile width. Expansions continue that dock
+  for longer ships, not the ship platform; their 8x16 reservations stay unchanged.
+  The ship illustration is unchanged, with clear space below the expansion dock.
+  Expansion previews snap to side slots, inherit parent orientation, and moves
+  use 8-tile increments. Connectivity rejects orphaned expansions.
+- Machine footprints (tiles): Assembler 5x5, Reactor 6x6, Refinery 3x3, Container (small) 2x2, Large Container 4x4, Materials Research 3x3, Computational Research 3x3, Splitter Mk. 1-3 1x1, Belt Balancer Mk. 1-3 2x1 (Mk. 2/3 geometry assumed equal to Mk. 1), Enrichment Chamber 7x7. Others still null.
 - Splitter Mk. 1 is 1x1 with one north-side input and three outputs; Belt Balancer Mk. 1 is 2x1 with two inputs and two outputs on opposite long sides. User-confirmed geometry/roles are in `data/machines.json`; rotation turns the ports.
-- Underground Belt has two 1x1 ends aligned horizontally/vertically, with up to six intervening tiles and confirmed 60/min capacity. First click is inlet, second is outlet. Only endpoints reserve surface tiles; spans can cross under machines/belts. Data lives in `data/machines.json`; pairs save in version 3 `belts` as `kind: "underground"` and ordered `cells` (two coordinates, no direction overrides). Flow jumps between ends, with rear inlet/forward outlet connections to machines, belts and distributors. Surface routes remain separate; no endpoint merging into the underground pair. R cannot turn one end; deleting either end removes the pair. Escape/tool changes cancel an unfinished pair. Unknown supply is inferred only when downstream demand is within capacity.
+- Underground Belt has two 1x1 ends aligned horizontally/vertically. Mk1's six intervening tiles and 60/min capacity are confirmed; Mk2/3's 120/180 per minute and six-tile spans are user-selected provisional assumptions (unverified). First click is inlet, second is outlet. Only endpoints reserve surface tiles; spans can cross under machines/belts. Tier data lives in `data/machines.json`; pairs save in version 3 `belts` as `kind: "underground"`, ordered `cells` (two coordinates, no direction overrides), and optional `tier` (omitted for Mk1). Flow jumps between ends, with rear inlet/forward outlet connections to machines, belts and distributors. Surface routes remain separate; no endpoint merging into the underground pair. R cannot turn one end; deleting either end removes the pair. Escape, tool changes or tier changes cancel an unfinished pair. Unknown supply is inferred only when downstream demand is within capacity.
 - Materials Research retains the `research` slug for saved-layout compatibility. It and Computational Research have one centered input (south at zero rotation), confirmed by user. Power remains unknown. Their `fixed_recipe` data automatically consumes Hull Plate 6/min and Basic Circuits 6/min respectively, with no recipe assignment. Fixed recipes participate in flow, hover and recipe details.
-- Ports are perimeter tiles INSIDE the footprint. Both container sizes have ports on every tile of every side (8/16 faces), sharing the same aggregation/distribution behavior. Refinery: middle tile of each side. Assembler: positions 2 and 4 of each side. Reactor: middle two tiles of each side (3 and 4).
+- Ports are perimeter tiles INSIDE the footprint. Both container sizes have ports on every tile of every side (8/16 faces), sharing the same aggregation/distribution behavior. Refinery: middle tile of each side. Assembler: positions 2 and 4 of each side. Reactor: middle two tiles of each side (3 and 4). Enrichment Chamber: positions 2, 4 and 6 of each side (user, 2026-11-30); roles unknown.
 - Machine corners are visually chamfered, but use the full square for collision. Container corners are barely cut because corner tiles are ports.
 - UNKNOWN: input/output roles and rotation rules for other machines, belt width/crossing/corner rules, the belt hand-off tile from dock ports, other machine sizes and ports, Station variants 2x2 B/C.
 
@@ -26,7 +45,7 @@ Goal: a static, GitHub Pages layout builder for the game Main Sequence (Early Ac
    Keep the left palette compact: descriptions and instructions are hover titles,
    while machine buttons show only names and footprints.
 3. Per-recipe readout from data/recipes.json (rates/min, power in MW), and a power total.
-4. Save/load JSON, URL-hash share link.
+4. Export/import JSON (Import JSON reuses the room-import dialog as an "Importing layout…" loading state until `restore` finishes), URL-hash share link.
    Export prompts for a filename (default `main-sequence-layout.json`), adds `.json`
    when missing, and cancels without downloading if dismissed.
    The Examples selector discovers JSON layouts in `examples/` from a local
@@ -57,17 +76,20 @@ Goal: a static, GitHub Pages layout builder for the game Main Sequence (Early Ac
    ports are saved as `disabledPorts` on the placement/room and never connect.
    Visual connections appear beside aligned machine ports. These rules are NOT
    confirmed game geometry; throughput and other machines' port roles remain unknown.
-6. Assemblers and Refineries support per-placement recipe selection from
+6. Assemblers, Refineries and Enrichment Chambers support per-placement recipe selection from
    data/recipes.json. Layout version 3 saves recipes and belts; versions 1/2 load.
 7. New sessions load data/default-layout.json: Dock above Station 1x1 above
    Control Center, connected vertically, with no machines or belts.
-   Shared URL layouts take priority; browser
-   saves are loaded only via Load. Clear empties the field. Usable tiles are white.
-8. Dock and Control Center bodies/entrances are grey and unbuildable (including
-   for belts). Dock ports stay highlighted. The dock's visible body is 11 tiles
-   wide and centered in its unchanged 16x16 placement reservation.
-   Dock ports are white tiles with outward arrows. The Control Center has an
-   inset hollow black circle. The starter view and Fit layout button fit and center
+   Shared URL layouts take priority. Clear empties the field; Reset re-fetches
+   data/default-layout.json and restores it. Usable tiles are white.
+8. Dock and Control Center bodies/entrances are unbuildable (including for belts).
+   Dock ports stay highlighted. The dock has an estimated top-down illustration
+   of its structure and ship, based on the user's reference image, inside its
+   unchanged 16x16 placement reservation.
+   Dock ports are white tiles with outward arrows. The Control Center is drawn
+   as an estimated circular body with concentric rings and a projecting entrance
+   based on the user's reference image; its 16x16 reservation is unchanged.
+   The starter view and Fit layout button fit and center
    the layout with padding (capped at 100%, subject to the 10% minimum zoom).
    Buttons, keyboard shortcuts and Ctrl/Cmd-wheel zoom anchor the visible canvas
    center rather than its upper-left corner or the pointer.
@@ -109,10 +131,20 @@ Goal: a static, GitHub Pages layout builder for the game Main Sequence (Early Ac
     from known downstream demand, summing through splitters (e.g. three 20/min
     refineries fed via two splitters: 20, 40, 60). Inferred tiles are colored
     like known flow (green when matching demand); hover marks them inferred.
-    Colors compare accepted supply with demand, capped at Mk1 capacity; otherwise
-    use capacity. Grey below / green equal / red above; amber unknown. Mk1 60/min is provisional
-    per user, stored with unverified confidence in data/belts.json. Higher tiers
-    are not modeled. At 200% zoom and above, each belt arrow becomes the tile's
+    Colors compare accepted supply with demand, capped at the belt's tier capacity; otherwise
+    use capacity. Grey below / green equal / red above; amber unknown. Belt tiers
+    (Mk1 60, Mk2 120, Mk3 180/min, user-confirmed 2026-11-30) live in data/belts.json
+    `tiers`. The unified Belts palette's selector sets the tier for new surface
+    routes, underground pairs, splitters and Belt Balancers without switching the
+    active tool. Existing machines are unchanged; a surface draft or extension
+    keeps its tier, and changing tier cancels an unfinished underground pair.
+    Underground palette names omit confidence badges; tooltips retain confidence.
+    Surface belts save an optional `tier` (omitted for Mk1); ending on another
+    tier's endpoint merges instead of joining, and the Selection panel changes a
+    placed surface or underground belt's tier, checking the target tunnel span.
+    Tiers draw 1/2/3 chevrons. Splitters and Belt
+    Balancers carry `capacity_per_min` (60/120/180); splitters scale throughput
+    down to it. Balancer flow is still not modeled. At 200% zoom and above, each belt arrow becomes the tile's
     total items/min (up to three significant digits; scientific notation for
     long values). Unknown totals show ?, never a misleading zero. Below 200%,
     arrows return. Hover details retain full per-item information.
@@ -136,5 +168,82 @@ Goal: a static, GitHub Pages layout builder for the game Main Sequence (Early Ac
 
 ## Workflow
 The player sends in-game screenshots to a separate chat agent (Hermes) that updates data/*.json and pushes. Pull before working; never block on missing data: treat null as "unknown" and show it in the UI.
+Splitters draw as full-tile squares (1px inset, no chamfer; visual only) with normal-size
+ports; double-clicking a machine selects it (switching to Select) even over a port,
+since the two clicks toggle the port back to its original state.
+Rooms may carry an optional `name` (≤40 chars, whitespace-collapsed; blank removes it),
+set by double-clicking a room in Select or room mode. It is drawn on the canvas after
+room floors and before machines, so machines and SVG belts/labels cover the watermark.
+The name dialog offers deletion for empty rooms and uses the same removal checks
+as Delete selected. For elevators, those checks cover the entire shaft and the
+dialog identifies a level with contents if removal is blocked.
+In Select mode, drag a room by an unoccupied floor or wall tile to move it in
+ROOM_STEP increments with its fully contained machines and belts. Press R during
+the drag to rotate its preview clockwise; dropping commits both the move and
+rotation. Rotation remaps contained object positions within the room. Machines
+keep their facing except `research` and `computational-research`, which rotate
+with the room to keep their input sides aligned. Belt tile directions stay fixed
+while their positions rotate. Crossing surface belts split into contiguous runs
+at the boundary, retaining tile directions and tiers. Crossing machines and
+underground pairs block movement; all rooms must remain connected and every
+resulting placement and belt must be valid. A cancelled or invalid drag leaves
+the layout unchanged. R also rotates room placement previews and committed room
+contents; ordinary machine facings and belt directions stay fixed, with the same
+research-machine exception. The Control Center's north-side entrance follows its
+room rotation; a moved/rotated preview commits only when it remains connected at
+a matching station opening.
+Room files: `roomTemplate` captures a room plus machines/belts wholly inside its
+bounds, with coordinates relative to the room origin, as
+`{format:"main-sequence-room", version:1, name, room:{size,rotation,name?,disabledPorts?}, placements, belts}`.
+Files are `*.room.json`. `parseRoomTemplate` validates and checks contents fit at the
+origin. Only Import room and Export room remain; both require a selected room.
+Import replaces it in place with file geometry/contents, retaining the target ID.
+Occupied targets require the room-import confirmation dialog; crossing items block
+replacement. `roomImportPlan` validates the entire project through `validateProject`
+before commit, including synchronized elevator changes and existing supported items.
+Selection/layout snapshots prevent stale asynchronous imports. `#room-import-dialog`
+stays open in a loading mode (actions hidden, Escape blocked) while the file is
+read, planned and applied, yielding a paint via `nextPaint()` before slow work, then
+closes with `replace` (success) or `failed`. Legacy browser-library
+storage is no longer used and is left untouched.
+The Level selector and Add above / Add below buttons sit above the canvas.
+New projects start on Main (level ID 0). Add above appends above the maximum ID;
+Add below prepends below the minimum, allowing negative levels. Each level has its
+own rooms, placements and belts; globals refer to the active level, and
+`projectLevels()` overlays the active arrays onto the stored levels. Switching
+cancels active edits and clears selection but preserves the viewport. Power,
+build cost and conveyor flow describe only the active level; elevators do not
+transfer conveyor flow. Clear resets the entire project to one empty Main level.
+Elevator placement creates a matching shaft at the same coordinates on every
+level; new levels inherit all shafts. Clicking an empty Station 1×1 with the
+Elevator tool replaces it in place. Each aligned position must be vacant or
+contain an empty Station 1×1; even crossing belts or machines block conversion.
+Replaced rooms keep their IDs and names. Moves/rotations carry each level's own
+contents, and deletion removes every corresponding elevator. These operations
+validate every level before committing. Room reachability may pass vertically
+through matching elevator shafts; disconnected rooms on the same level are
+rejected unless reachable via another level.
+Multi-level persistence is `{version:4, activeLevel, levels:[{id,name,rooms,placements,belts}]}`.
+Object IDs are unique project-wide. Restore validates all levels and aligned
+elevator sets atomically. Level IDs are signed safe integers, distinct from positive
+object IDs; level 0 is named Main. Main-only projects still serialize as
+version 3; old versions 1-3 load into Main. Existing version 4 level IDs are retained.
+Export and share include all
+levels and preserve the selected level.
+Station view (`setIsometric`/`drawIsometric`) is a read-only SVG overview in
+`#iso-wrap`; it reads `projectLevels()` and never mutates layout state. Levels
+stack in numeric level order, lowest first. Most rooms use their rectangular reservation; the Dock and
+Control Center use their projected top-down silhouettes and deck details, including
+room rotation. Mining Drones bays use rounded hulls and drone details shared with
+the top-down drawing; Mk2 retains its longer hull from room data.
+Station view shows rooms only (no machines or belts); elevator shafts span adjacent levels.
+Spaceports and their half-width expansions also use shaped slabs; the Spaceport's
+ship and crane are shared between the top-down and isometric renderers.
+Painter order is level by level, then by isometric depth within a level. Editing
+keys are ignored while it is open; clicking a level switches to it in the editor.
+The Build cost panel sums wiki `Build cost` tables for placed machines, surface
+belt tiles (per tile, from each tier's `machine_slug`) and underground pairs (per
+pair, via the tier's `build_cost_from`); costs and per-pair quantities are
+unverified. Machines without costs are listed as unknown.
 `index.html` versions the JavaScript and stylesheet URLs with query strings; bump
 the corresponding token when changing either asset so browsers fetch the update.

@@ -7,7 +7,6 @@ const vm = require("node:vm");
 async function app(hash = "") {
   const root = join(__dirname, "..");
   const elements = new Map();
-  const saved = new Map();
   function element() {
     return {
       style: {}, dataset: {}, children: [], listeners: {}, attributes: {},
@@ -45,10 +44,6 @@ async function app(hash = "") {
     window: element(),
     location: { hash },
     TextEncoder, TextDecoder, btoa, atob, Blob,
-    localStorage: {
-      setItem: (key, value) => saved.set(key, value),
-      getItem: key => saved.get(key) ?? null
-    },
     fetch: async path => {
       if (path === "examples/") return { ok: false, status: 404 };
       if (path === "https://api.github.com/repos/bremonline/main-sequence-layout/contents/examples?ref=main") {
@@ -60,7 +55,7 @@ async function app(hash = "") {
   });
   vm.runInContext(readFileSync(join(root, "app.js"), "utf8"), context);
   await new Promise(resolve => setImmediate(resolve));
-  assert.equal(vm.runInContext("machines.length", context), 10);
+  assert.equal(vm.runInContext("machines.length", context), 15);
   return {
     run: code => vm.runInContext(code, context),
     pointerAt(name, x, y) {
@@ -76,8 +71,9 @@ async function app(hash = "") {
 
 test("belt machines are grouped beside belts with confirmed footprints and port roles", async () => {
   const { run } = await app();
-  assert.equal(run('document.getElementById("machine-list").children.length'), 7);
-  assert.equal(run('document.getElementById("belt-machine-list").children.length'), 3);
+  assert.equal(run('document.getElementById("machine-list").children.length'), 8);
+  assert.equal(run('document.getElementById("belt-machine-list").children.length'), 4);
+  assert.equal(run('document.getElementById("belt-machine-list").children[0] === document.getElementById("belt")'), true);
   assert.equal(run('machineFootprint(getMachine("splitter-mk-1")).join("x")'), "1x1");
   assert.equal(run('machineFootprint(getMachine("belt-balancer-mk-1")).join("x")'), "2x1");
   assert.equal(run('machinePorts(getMachine("splitter-mk-1")).filter(p=>p.role==="input").length'), 1);
@@ -85,6 +81,80 @@ test("belt machines are grouped beside belts with confirmed footprints and port 
   assert.equal(run('machinePorts(getMachine("belt-balancer-mk-1")).filter(p=>p.role==="input").length'), 2);
   assert.equal(run('machinePorts(getMachine("belt-balancer-mk-1")).filter(p=>p.role==="output").length'), 2);
   assert.equal(run('machinePorts(getMachine("splitter-mk-1"),1).find(p=>p.role==="input").side'), "east");
+});
+
+test("one belt tier controls the palette without changing the active tool or preview rotation", async () => {
+  const { run, pointer } = await app();
+  run('restore({version:3,rooms:[{id:1,size:"1x1",x:48,y:32}],placements:[],belts:[]})');
+  const changeTier = tier => {
+    const select = run('document.getElementById("belt-tier")');
+    select.value = String(tier);
+    select.listeners.change({ target: select });
+  };
+  for (const tier of [1, 2, 3]) {
+    changeTier(tier);
+    assert.equal(run("tool.type"), "select");
+    const slugs = JSON.parse(run('JSON.stringify(document.getElementById("belt-machine-list").children.slice(1).map(b=>b.dataset.slug))'));
+    assert.deepEqual(slugs.sort(), ["underground-belt", `belt-balancer-mk-${tier}`, `splitter-mk-${tier}`].sort());
+    const label = run('document.getElementById("belt-machine-list").children.find(b=>b.dataset.slug==="underground-belt").children[0].textContent');
+    assert.match(label, new RegExp(`Mk${tier}`));
+    assert.equal(label.includes("unverified"), false);
+    const title = run('document.getElementById("belt-machine-list").children.find(b=>b.dataset.slug==="underground-belt").title');
+    if (tier > 1) assert.match(title, /unverified/);
+  }
+  run(`document.getElementById("belt-machine-list").children.find(b=>b.dataset.slug==="splitter-mk-3").listeners.click();
+    updatePreview({x:52,y:37});rotateSelected()`);
+  changeTier(2);
+  assert.equal(run("tool.slug"), "splitter-mk-2");
+  assert.equal(run("preview.placement.slug"), "splitter-mk-2");
+  assert.equal(run("preview.placement.rotation"), 1);
+  pointer("pointerdown", 52, 37);
+  assert.equal(run("placements[0].slug"), "splitter-mk-2");
+  assert.equal(run("placements[0].rotation"), 1);
+  run(`document.getElementById("belt-machine-list").children.find(b=>b.dataset.slug==="belt-balancer-mk-2").listeners.click();
+    updatePreview({x:56,y:38});rotateSelected()`);
+  changeTier(1);
+  assert.equal(run("tool.slug"), "belt-balancer-mk-1");
+  assert.equal(run("preview.placement.rotation"), 1);
+  pointer("pointerdown", 56, 38);
+  assert.equal(run("placements[1].slug"), "belt-balancer-mk-1");
+  assert.equal(run("placements[1].rotation"), 1);
+});
+
+test("changing the shared tier keeps surface drafts and cancels unfinished underground pairs", async () => {
+  const { run, pointer } = await app();
+  run('restore({version:3,rooms:[{id:1,size:"1x1",x:32,y:32}],placements:[],belts:[]})');
+  const changeTier = tier => {
+    const select = run('document.getElementById("belt-tier")');
+    select.value = String(tier);
+    select.listeners.change({ target: select });
+  };
+  changeTier(2);
+  run('document.getElementById("belt").listeners.click()');
+  pointer("pointerdown", 35, 35); pointer("pointerup", 35, 35);
+  assert.equal(run("beltDraft.clickMode"), true);
+  changeTier(3);
+  assert.equal(run("tool.type"), "belt");
+  assert.equal(run("beltDraft.tier"), 2);
+  assert.match(run('document.getElementById("status").textContent'), /current belt keeps its tier/);
+  pointer("pointermove", 38, 35); pointer("pointerdown", 38, 35);
+  assert.equal(run("belts[0].tier"), 2);
+  pointer("pointermove", 35, 37);
+  changeTier(1);
+  assert.equal(run("preview.tier"), 1);
+  changeTier(3);
+  run('document.getElementById("belt-machine-list").children.find(b=>b.dataset.slug==="underground-belt").listeners.click()');
+  pointer("pointerdown", 34, 39);
+  changeTier(3);
+  assert.notEqual(run("undergroundStart"), null);
+  changeTier(1);
+  assert.equal(run("tool.type"), "underground");
+  assert.equal(run("undergroundStart"), null);
+  assert.match(run('document.getElementById("status").textContent'), /unfinished underground pair cancelled/);
+  pointer("pointerdown", 34, 40);
+  assert.equal(run("belts.length"), 1);
+  pointer("pointerdown", 40, 40);
+  assert.equal(run("belts[1].tier"), undefined);
 });
 
 test("export asks for a filename, adds the JSON extension, and respects cancellation", async () => {
@@ -253,10 +323,9 @@ test("an example response does not overwrite a layout edited or reloaded while i
   assert.match(run("statusEl.textContent"), /cancelled.*layout.*changed or reloaded/i);
   assert.equal(run('document.getElementById("example-select").disabled'), false);
 
-  run('document.getElementById("save").listeners.click()');
   const replaced = run(`document.getElementById("example-select").value="Computational60.json";
     document.getElementById("example-select").listeners.change({target:document.getElementById("example-select")})`);
-  run('document.getElementById("load").listeners.click()');
+  run('restore({version:3,rooms:[],placements:[],belts:[]})');
   run('finishExampleFetch(originalFetch("examples/Computational60.json"))');
   await replaced;
   assert.equal(run("rooms.length"), 0);
@@ -384,6 +453,38 @@ test("underground belts place in two clicks across six intervening tiles, save, 
   assert.equal(run("belts.length"),1);
 });
 
+test("each underground tier places within its range and survives layout and room-file round trips", async () => {
+  const { run, pointer } = await app();
+  run('globalThis.nodes=node=>[node,...node.children.flatMap(nodes)]');
+  for (const tier of [1, 2, 3]) {
+    run(`restore({version:3,rooms:[{id:1,size:"1x1",x:32,y:32}],placements:[],belts:[]});
+      document.getElementById("belt-tier").listeners.change({target:{value:"${tier}"}});
+      document.getElementById("belt-machine-list").children.find(b=>b.dataset.slug==="underground-belt").listeners.click()`);
+    const title = run('document.getElementById("belt-machine-list").children.find(b=>b.dataset.slug==="underground-belt").title');
+    assert.match(title, new RegExp(`Capacity ${tier * 60}/min`));
+    if (tier > 1) assert.match(title, /unverified/);
+    pointer("pointerdown", 35, 35);
+    pointer("pointerdown", 43, 35);
+    assert.equal(run("belts.length"), 0);
+    assert.match(run('document.getElementById("status").textContent'), /at most 6 intervening tiles/);
+    pointer("pointerdown", 42, 35);
+    assert.equal(run("belts[0].tier"), tier === 1 ? undefined : tier);
+    assert.equal(run("beltCapacityOf(belts[0])"), tier * 60);
+    assert.match(run('document.getElementById("selection-details").textContent'), new RegExp(`Underground Belt Mk${tier}.*capacity ${tier * 60}/min`));
+    if (tier > 1) assert.match(run('document.getElementById("selection-details").textContent'), /unverified/);
+    assert.equal(run(`nodes(symbols).filter(n=>n.attributes["data-symbol"]==="belt-arrow" && n.attributes["data-tier"]==="${tier}").length`), 2);
+    run("globalThis.savedTunnel=JSON.stringify(serialize());restore(JSON.parse(savedTunnel))");
+    assert.equal(run("JSON.stringify(serialize())"), run("savedTunnel"));
+    run(`globalThis.savedRoom=parseRoomTemplate(roomTemplate(rooms[0],"Tunnel").template);
+      globalThis.targetRoom=placeRoom({size:"1x1",x:48,y:32,rotation:0});
+      selected={type:"room",id:targetRoom.id};
+      applyRoomImport(roomImportTarget(),savedRoom)`);
+    assert.equal(run("belts.length"), 2);
+    assert.equal(run("belts[1].tier"), tier === 1 ? undefined : tier);
+    assert.equal(run("JSON.stringify(belts[1].cells)"), '[{"x":51,"y":35},{"x":58,"y":35}]');
+  }
+});
+
 test("underground flow connects machines, surface belts, and splitters in every direction with a 60/min limit", async () => {
   const { run } = await app();
   run(`recipes.push({name:"Tunnel source",machine:"refinery",inputs:[],
@@ -461,6 +562,96 @@ test("underground inputs infer feasible demand but never infer flow exceeding tu
     assert.equal(run(`beltFlow.get("${cell}").unknown`),true);
     assert.ok(run(`beltFlow.get("${cell}").total`)<=60);
   }
+});
+
+test("underground tier capacity caps known flows and bounds inferred demand", async () => {
+  const { run, pointer } = await app();
+  run(`recipes.push({name:"Tier tunnel source",machine:"refinery",inputs:[],
+    outputs:[{item:"ore",per_min:"160/min"},{item:"water",per_min:"80/min"}]})`);
+  for (const tier of [1, 2, 3]) {
+    const capacity = tier * 60;
+    run(`restore({version:3,rooms:[{id:1,size:"2x2",x:32,y:32}],
+      placements:[{id:2,slug:"refinery",x:36,y:39,rotation:0,recipe:"Tier tunnel source"}],
+      belts:[{id:3,kind:"underground",tier:${tier},cells:[{x:39,y:40},{x:45,y:40}]},
+        {id:4,tier:3,cells:[{x:46,y:40},{x:47,y:40}]}]})`);
+    for (const cell of ["39,40", "45,40", "46,40"]) {
+      assert.equal(run(`beltFlow.get("${cell}").total`), capacity);
+      assert.equal(run(`beltFlow.get("${cell}").rates.get("ore")`), capacity * 2 / 3);
+      assert.equal(run(`beltFlow.get("${cell}").rates.get("water")`), capacity / 3);
+      assert.equal(run(`beltFlow.get("${cell}").unknown`), false);
+    }
+    pointer("pointermove", 45, 40);
+    assert.match(run("canvas.title"), new RegExp(`Tunnel capacity: ${capacity}/min`));
+    if (tier > 1) assert.match(run("canvas.title"), /unverified/);
+    run(`recipes.find(r=>r.name==="Hull Plate Titanium Crafting").inputs[0].per_min="${capacity}/min";
+      restore({version:3,rooms:[{id:1,size:"2x2",x:32,y:32}],
+        placements:[{id:2,slug:"assembler",x:48,y:39,rotation:0,recipe:"Hull Plate Titanium Crafting"}],
+        belts:[{id:3,kind:"underground",tier:${tier},cells:[{x:40,y:40},{x:47,y:40}]}]})`);
+    for (const cell of ["40,40", "47,40"]) {
+      assert.equal(run(`beltFlow.get("${cell}").total`), capacity);
+      assert.equal(run(`beltFlow.get("${cell}").inferred`), true);
+    }
+    run(`recipes.find(r=>r.name==="Hull Plate Titanium Crafting").inputs[0].per_min="${capacity + 1}/min";draw()`);
+    for (const cell of ["40,40", "47,40"]) assert.equal(run(`beltFlow.get("${cell}").unknown`), true);
+  }
+});
+
+test("selected underground tiers update costs and reject invalid or out-of-range changes", async () => {
+  const { run } = await app();
+  run(`restore({version:3,rooms:[{id:1,size:"1x1",x:32,y:32}],placements:[],
+    belts:[{id:2,kind:"underground",cells:[{x:35,y:34},{x:40,y:34}]},
+      {id:3,kind:"underground",tier:2,cells:[{x:35,y:36},{x:40,y:36}]},
+      {id:4,kind:"underground",tier:3,cells:[{x:35,y:38},{x:40,y:38}]}]});
+    selected={type:"belt",id:4};updateDetails()`);
+  const cost = () => JSON.parse(run("JSON.stringify(Object.fromEntries(buildCostSummary().totals))"));
+  assert.deepEqual(cost(), { "Lightweight Frames": 6, "Basic Motor": 8, "Servomotor": 10, "Maglev Coupling": 12 });
+  assert.equal(run('document.getElementById("build-cost").children[0].textContent'),
+    "0 machines · 3 underground pairs (Mk1 1, Mk2 1, Mk3 1)");
+  const select = run('document.getElementById("selected-belt-tier")');
+  select.value = "2";
+  select.listeners.change({ target: select });
+  assert.equal(run("belts[2].tier"), 2);
+  assert.equal(run("beltCapacityOf(belts[2])"), 120);
+  assert.deepEqual(cost(), { "Lightweight Frames": 6, "Basic Motor": 8, "Servomotor": 20 });
+  select.value = "1";
+  select.listeners.change({ target: select });
+  assert.equal(run('"tier" in belts[2]'), false);
+  assert.equal(run("beltCapacityOf(belts[2])"), 60);
+  select.value = "4";
+  select.listeners.change({ target: select });
+  assert.equal(select.value, "1");
+  assert.match(run('document.getElementById("status").textContent'), /Invalid belt tier/);
+  run('undergroundInfo(2).max_intervening_tiles=2');
+  select.value = "2";
+  select.listeners.change({ target: select });
+  assert.equal(select.value, "1");
+  assert.equal(run("belts[2].tier"), undefined);
+  assert.match(run('document.getElementById("status").textContent'), /Cannot change underground tier:.*at most 2 intervening tiles/);
+});
+
+test("underground tier data rejects invalid capacity or range but missing costs remain unknown", async () => {
+  const { run } = await app();
+  run(`globalThis.originalFetch=fetch;
+    fetch=async (path,options)=>{
+      const response=await originalFetch(path,options);
+      if(path!=="data/machines.json")return response;
+      const data=await response.json();mutateMachines(data);
+      return {ok:true,json:async()=>data};
+    }`);
+  for (const change of [
+    'm.tiers=m.tiers.filter(t=>t.tier!==2)',
+    'm.tiers.find(t=>t.tier===2).capacity_per_min=0',
+    'm.tiers.find(t=>t.tier===2).max_intervening_tiles=-1'
+  ]) {
+    run(`globalThis.mutateMachines=data=>{const m=data.machines.find(m=>m.slug==="underground-belt");${change}}`);
+    await assert.rejects(run("loadData()"), /Missing underground belt data for Mk2/);
+  }
+  run('globalThis.mutateMachines=data=>{data.machines=data.machines.filter(m=>m.slug!=="underground-belt-mk-2")}');
+  await run("loadData()");
+  run(`restore({version:3,rooms:[{id:1,size:"1x1",x:32,y:32}],placements:[],
+    belts:[{id:2,kind:"underground",tier:2,cells:[{x:35,y:34},{x:40,y:34}]}]})`);
+  assert.equal(run('buildCostSummary().unknown.get("Underground Belt Mk2 pair")'), 1);
+  assert.match(run('document.getElementById("build-cost").children.at(-1).textContent'), /Cost unknown: Underground Belt Mk2 pair/);
 });
 
 test("palette selections toggle off and Escape clears selection", async () => {
@@ -632,13 +823,185 @@ test("dock and control center previews rotate, including before hovering", async
   }
 });
 
+test("R rotates room placement previews and dragging rooms without turning their contents", async () => {
+  const { run, pointer } = await app();
+  run(`restore({version:3,rooms:[],placements:[],belts:[]});
+    setTool({type:"room",size:"2x1"});updatePreview({x:16,y:16});
+    window.listeners.keydown({key:"r",target:{tagName:"BODY"},preventDefault(){}});
+    globalThis.previewSize=dimensions(preview.room).join(",")`);
+  assert.equal(run("preview.room.rotation"), 1);
+  assert.equal(run("previewSize"), "16,32");
+  assert.match(run('document.getElementById("status").textContent'), /Room rotation: 90°/);
+  pointer("pointerdown", 16, 16);
+  assert.equal(run("rooms[0].rotation"), 1);
+  assert.equal(run("dimensions(rooms[0]).join(',')"), "16,32");
+  run(`belts=[{id:2,cells:[{x:20,y:20},{x:21,y:20}]}];
+    setTool({type:"room",size:"1x1"});cursorPoint={x:20,y:20};updatePreview(cursorPoint);
+    window.listeners.keydown({key:"r",target:{tagName:"BODY"},preventDefault(){}})`);
+  assert.equal(run("preview.room.rotation"), 1);
+  assert.equal(run("beltDirection(belts[0].cells,0)"), 0);
+
+  run(`restore({version:3,rooms:[{id:1,size:"1x1",x:32,y:32},{id:2,size:"1x1",x:48,y:32}],
+    placements:[{id:3,slug:"assembler",x:34,y:34,rotation:0},
+      {id:4,slug:"research",x:40,y:40,rotation:0},{id:5,slug:"computational-research",x:40,y:43,rotation:0}],
+    belts:[{id:6,tier:2,cells:[{x:39,y:36},{x:39,y:37},{x:40,y:37,direction:0}]}]});
+    globalThis.beforeRotation=JSON.stringify(serialize());
+    globalThis.beltDirections=belts[0].cells.map((_,i)=>beltDirection(belts[0].cells,i));
+    setTool({type:"select"})`);
+  pointer("pointerdown", 33, 33);
+  pointer("pointermove", 33, 33);
+  run('window.listeners.keydown({key:"r",target:{tagName:"BODY"},preventDefault(){}})');
+  assert.equal(run("drag.rotation"), 1);
+  assert.equal(run("drag.plan.problem"), null);
+  assert.equal(run("JSON.stringify(serialize())"), run("beforeRotation"));
+  pointer("pointerup", 33, 33);
+  assert.equal(run("rooms[0].rotation"), 1);
+  assert.deepEqual(JSON.parse(run('JSON.stringify(placements.map(p=>[p.slug,p.x,p.y,p.rotation]))')), [
+    ["assembler",41,34,0], ["research",37,40,1], ["computational-research",34,40,1]
+  ]);
+  assert.equal(run("JSON.stringify(belts[0].cells.map((_,i)=>beltDirection(belts[0].cells,i)))"),
+    run("JSON.stringify(beltDirections)"));
+  assert.equal(run("belts[0].tier"), 2);
+  assert.equal(run('document.getElementById("status").textContent'), "Room rotated");
+});
+
+test("R rotates a moved Control Center until its entrance faces the connected station", async () => {
+  const { run, pointer } = await app();
+  run(`restore({version:3,rooms:[{id:1,size:"1x1",x:32,y:32},
+    {id:2,size:"control-center",x:32,y:48,rotation:0}],placements:[],belts:[]})`);
+  pointer("pointerdown", 33, 49);
+  pointer("pointermove", 49, 33);
+  run(`const pressR=()=>window.listeners.keydown({
+    key:"r",target:{tagName:"BODY"},preventDefault(){}
+  }); pressR();globalThis.firstTurn=drag.plan.problem;
+     pressR();globalThis.secondTurn=drag.plan.problem;
+     pressR();globalThis.thirdTurn=drag.plan.problem`);
+  assert.match(run("firstTurn"), /disconnect/);
+  assert.match(run("secondTurn"), /disconnect/);
+  assert.equal(run("thirdTurn"), null);
+  pointer("pointerup", 49, 33);
+  assert.equal(run("rooms[1].x"), 48);
+  assert.equal(run("rooms[1].y"), 32);
+  assert.equal(run("rooms[1].rotation"), 3);
+  assert.equal(run("roomsConnect(rooms[0],rooms[1])"), true);
+  assert.equal(run("allRoomsConnected(rooms)"), true);
+  assert.match(run('document.getElementById("status").textContent'), /Room rotated/);
+});
+
+test("dragging a rotated dock cycles through all four orientations, including zero", async () => {
+  const { run, pointer } = await app();
+  for (const rotation of [1, 2, 3]) {
+    run(`restore({version:3,rooms:[{id:1,size:"dock",x:48,y:32,rotation:${rotation}}],
+      placements:[],belts:[]})`);
+    pointer("pointerdown", 50, 34);
+    for (let turn = 1; turn <= 8; turn++) {
+      run('window.listeners.keydown({key:"r",target:{tagName:"BODY"},preventDefault(){}})');
+      assert.equal(run("drag.rotation"), (rotation + turn) % 4);
+      assert.equal(run("drag.plan.room.rotation"), (rotation + turn) % 4);
+    }
+    pointer("pointerup", 50, 34);
+    assert.equal(run("rooms[0].rotation"), rotation);
+  }
+});
+
 test("room rotation cannot disconnect rooms or invalidate machines", async () => {
   const { run } = await app();
   run('restore({version:2,rooms:[{id:1,size:"1x1",x:48,y:32},{id:2,size:"dock",x:48,y:48}],placements:[]}); selected={type:"room",id:2}; rotateSelected()');
   assert.equal(run("rooms[1].rotation"), 0);
   assert.match(run('document.getElementById("status").textContent'), /Cannot rotate room/);
   run('restore({version:2,rooms:[{id:1,size:"2x1",x:48,y:32}],placements:[{id:2,slug:"assembler",x:70,y:34,rotation:0}]}); selected={type:"room",id:1}; rotateSelected()');
-  assert.equal(run("rooms[0].rotation"), 0);
+  assert.equal(run("rooms[0].rotation"), 1);
+  assert.equal(run("placements[0].rotation"), 0);
+  assert.equal(run("canPlace(getMachine(placements[0].slug),placements[0].x,placements[0].y,placements[0].rotation,placements[0].id)"), true);
+});
+
+test("dragging a room moves its contents and keeps the preview non-destructive", async () => {
+  const { run, pointer } = await app();
+  run(`restore({version:3,rooms:[{id:1,size:"1x1",x:32,y:32,name:"Fuel"}],
+    placements:[{id:2,slug:"refinery",x:34,y:34,rotation:0,recipe:"Hydrogen Fuel Fuel",disabledPorts:["1,0,north"]}],
+    belts:[{id:3,tier:2,cells:[{x:38,y:36},{x:39,y:36,direction:1},{x:39,y:37}]},
+      {id:4,kind:"underground",tier:3,cells:[{x:42,y:36},{x:42,y:41}]}]});
+    globalThis.beforeMove = JSON.stringify(serialize());
+    globalThis.nodes = node => [node,...node.children.flatMap(nodes)];`);
+  pointer("pointerdown", 45, 45);
+  assert.equal(run("selected.type"), "room");
+  pointer("pointerup", 45, 45);
+  pointer("pointerdown", 45, 45);
+  pointer("pointermove", 61, 45);
+  assert.equal(run("JSON.stringify(serialize())"), run("beforeMove"));
+  assert.equal(run("drag.plan.room.x"), 48);
+  assert.ok(run('nodes(symbols).some(n=>n.attributes["data-symbol"]==="room-move-belts")'));
+  pointer("pointerup", 61, 45);
+  assert.equal(run("selected.id"), 1);
+  assert.equal(run("rooms[0].x"), 48);
+  assert.equal(run("rooms[0].name"), "Fuel");
+  assert.equal(run("placements[0].x"), 50);
+  assert.equal(run("placements[0].recipe"), "Hydrogen Fuel Fuel");
+  assert.equal(run('placements[0].disabledPorts[0]'), "1,0,north");
+  assert.equal(run("belts[0].cells[0].x"), 54);
+  assert.equal(run("belts[0].cells[1].direction"), 1);
+  assert.equal(run("belts[0].tier"), 2);
+  assert.equal(run("belts[1].cells[0].x"), 58);
+  assert.equal(run("belts[1].cells[1].y"), 41);
+  assert.equal(run("belts[1].tier"), 3);
+  run("globalThis.savedMove=JSON.stringify(serialize());restore(JSON.parse(savedMove))");
+  assert.equal(run("JSON.stringify(serialize())"), run("savedMove"));
+});
+
+test("moving a room splits crossing surface belts and preserves each tile's direction", async () => {
+  const { run, pointer } = await app();
+  run(`restore({version:3,rooms:[{id:1,size:"1x1",x:32,y:32},{id:2,size:"1x1",x:48,y:32}],
+    placements:[],belts:[{id:3,tier:3,cells:[
+      {x:46,y:37},{x:47,y:37},{x:47,y:38},{x:48,y:38},{x:49,y:38},
+      {x:49,y:39},{x:48,y:39},{x:47,y:39},{x:46,y:39}]}]});
+    globalThis.directions = belts[0].cells.map((_,i)=>beltDirection(belts[0].cells,i));`);
+  pointer("pointerdown", 34, 34);
+  pointer("pointermove", 50, 50);
+  assert.match(run('document.getElementById("status").textContent'), /1 crossing belt will split/);
+  pointer("pointerup", 50, 50);
+  assert.equal(run("rooms[0].x"), 48);
+  assert.equal(run("rooms[0].y"), 48);
+  assert.equal(run("belts.length"), 3);
+  assert.equal(run("new Set(belts.map(b=>b.id)).size"), 3);
+  assert.equal(run("belts.every(b=>b.tier===3)"), true);
+  assert.equal(run("belts[0].cells[2].direction"), 0);
+  assert.equal(run("JSON.stringify(belts.flatMap(b=>b.cells.map((_,i)=>beltDirection(b.cells,i))))"),
+    run("JSON.stringify(directions)"));
+  assert.equal(run("belts[0].cells[0].x"), 62);
+  assert.equal(run("belts[1].cells[0].x"), 48);
+  assert.equal(run("belts[2].cells[0].x"), 63);
+  assert.match(run('document.getElementById("status").textContent'), /split at the boundary/);
+  run("globalThis.savedSplit=JSON.stringify(serialize());restore(JSON.parse(savedSplit))");
+  assert.equal(run("JSON.stringify(serialize())"), run("savedSplit"));
+});
+
+test("room moves cancel without changing the layout when connections or contents prevent them", async () => {
+  const { run, pointer } = await app();
+  for (const [contents, reason] of [
+    ['placements:[{id:3,slug:"container",x:47,y:38,rotation:0}],belts:[]', /machine crosses/],
+    ['placements:[],belts:[{id:3,kind:"underground",cells:[{x:46,y:39},{x:50,y:39}]}]', /underground belt crosses/]
+  ]) {
+    run(`restore({version:3,rooms:[{id:1,size:"1x1",x:32,y:32},{id:2,size:"1x1",x:48,y:32}],${contents}});
+      globalThis.beforeBlocked=JSON.stringify(serialize())`);
+    pointer("pointerdown", 34, 34);
+    pointer("pointermove", 50, 50);
+    pointer("pointerup", 50, 50);
+    assert.equal(run("JSON.stringify(serialize())"), run("beforeBlocked"));
+    assert.match(run('document.getElementById("status").textContent'), reason);
+  }
+  run(`restore({version:3,rooms:[{id:1,size:"1x1",x:32,y:32},{id:2,size:"1x1",x:48,y:32},
+    {id:3,size:"1x1",x:64,y:32}],placements:[],belts:[]});
+    globalThis.beforeBlocked=JSON.stringify(serialize())`);
+  pointer("pointerdown", 50, 34);
+  pointer("pointermove", 34, 18);
+  pointer("pointerup", 34, 18);
+  assert.equal(run("JSON.stringify(serialize())"), run("beforeBlocked"));
+  assert.match(run('document.getElementById("status").textContent'), /disconnect/);
+  pointer("pointerdown", 34, 34);
+  pointer("pointermove", 34, 50);
+  run('window.listeners.keydown({key:"Escape",target:{tagName:"BODY"}})');
+  assert.equal(run("drag"), null);
+  assert.equal(run("JSON.stringify(serialize())"), run("beforeBlocked"));
 });
 
 test("dock and control center are unbuildable in every orientation but still connect", async () => {
@@ -662,6 +1025,259 @@ test("dock and control center are unbuildable in every orientation but still con
   }
 });
 
+test("elevators allow building only on the six outermost opening tiles of each side", async () => {
+  const { run } = await app();
+  for (let rotation = 0; rotation < 4; rotation++) {
+    run(`restore({version:3,rooms:[{id:1,size:"elevator",x:32,y:32,rotation:${rotation}}],
+      placements:[],belts:[]})`);
+    for (let y = 0; y < 16; y++) for (let x = 0; x < 16; x++) {
+      const usable = ((x === 0 || x === 15) && y >= 5 && y <= 10) ||
+        ((y === 0 || y === 15) && x >= 5 && x <= 10);
+      assert.equal(run(`tileIsUsable(${32 + x},${32 + y})`), usable);
+    }
+    assert.equal(run('canPlace(getMachine("splitter-mk-1"),37,32)'), true);
+    assert.equal(run('canPlace(getMachine("container"),37,32)'), false);
+    assert.equal(run("beltProblem([{x:37,y:32},{x:38,y:32}])"), null);
+    assert.match(run("beltProblem([{x:37,y:32},{x:37,y:33}])"), /usable/);
+    assert.equal(run('canAddRoom({size:"1x1",x:48,y:32,rotation:0})'), true);
+  }
+});
+
+test("Main starts at zero and levels extend above and below with inherited elevator shafts", async () => {
+  const { run } = await app();
+  assert.equal(run("activeLevelId"), 0);
+  assert.equal(run('document.getElementById("level-select").children[0].textContent'), "Main");
+  run(`restore({version:3,rooms:[{id:1,size:"elevator",x:48,y:32,rotation:1,name:"Central"}],
+    placements:[],belts:[]});
+    document.getElementById("level-add-below").listeners.click();
+    document.getElementById("level-add-below").listeners.click();
+    document.getElementById("level-add").listeners.click();
+    document.getElementById("level-add").listeners.click()`);
+  assert.equal(run("activeLevelId"), 2);
+  assert.deepEqual(JSON.parse(run("JSON.stringify(projectLevels().map(level=>[level.id,level.name]))")),
+    [[-2, "Level -2"], [-1, "Level -1"], [0, "Main"], [1, "Level 1"], [2, "Level 2"]]);
+  assert.equal(run("projectLevels().every(level=>level.rooms.length===1&&level.rooms[0].rotation===1&&level.rooms[0].name==='Central')"), true);
+  assert.equal(run("new Set(projectLevels().flatMap(level=>level.rooms.map(room=>room.id))).size"), 5);
+  run(`switchLevel(-1);globalThis.signedProject=JSON.stringify(serialize());
+    globalThis.signedHash=projectHash();
+    globalThis.unordered=serialize();unordered.levels.reverse();restore(unordered)`);
+  assert.equal(run("JSON.stringify(serialize())"), run("signedProject"));
+  run(`setIsometric(true)`);
+  assert.deepEqual(JSON.parse(run(`JSON.stringify(isoView.children.filter(node=>node.tagName==="g").map(node=>node.attributes["data-level"]))`)),
+    ["-2", "-1", "0", "1", "2"]);
+  run(`setIsometric(false);document.getElementById("clear").listeners.click()`);
+  assert.equal(run("activeLevelId"), 0);
+  assert.equal(run("levels.length"), 1);
+  assert.equal(run("levels[0].name"), "Main");
+  assert.equal(run("serialize().version"), 3);
+  run(`location.hash="#layout="+signedHash;restoreHash()`);
+  assert.equal(run("JSON.stringify(serialize())"), run("signedProject"));
+  run("switchLevel(0);globalThis.mainSelected=JSON.stringify(serialize());restore(serialize())");
+  assert.equal(run("JSON.stringify(serialize())"), run("mainSelected"));
+});
+
+test("level controls isolate editing, cancel drafts, and preserve every level through saves and share links", async () => {
+  const { run, pointer } = await app();
+  run(`restore({version:3,rooms:[{id:1,size:"1x1",x:32,y:32}],
+    placements:[{id:2,slug:"refinery",x:34,y:34,rotation:0}],
+    belts:[{id:3,tier:2,cells:[{x:40,y:40}]}]});
+    document.getElementById("level-add").listeners.click()`);
+  assert.equal(run("activeLevelId"), 1);
+  assert.equal(run("rooms.length+placements.length+belts.length"), 0);
+  run('setTool({type:"room",size:"1x1"})');
+  pointer("pointerdown", 32, 32);
+  run('setTool({type:"machine",slug:"container"})');
+  pointer("pointerdown", 34, 34);
+  run('setTool({type:"belt"})');
+  pointer("pointerdown", 40, 40);
+  pointer("pointerup", 40, 40);
+  assert.notEqual(run("beltDraft"), null);
+  run('document.getElementById("level-select").listeners.change({target:{value:"0"}})');
+  assert.equal(run("beltDraft"), null);
+  assert.equal(run("selected"), null);
+  assert.equal(run("placements[0].slug"), "refinery");
+  assert.equal(run("belts[0].tier"), 2);
+  run(`globalThis.savedProject=JSON.stringify(serialize());
+    globalThis.sharedProject=projectHash();
+    document.getElementById("clear").listeners.click()`);
+  assert.equal(run("levels.length"), 1);
+  run("restore(JSON.parse(savedProject))");
+  assert.equal(run("JSON.stringify(serialize())"), run("savedProject"));
+  run('switchLevel(1)');
+  assert.equal(run("placements[0].slug"), "container");
+  assert.equal(run("belts.length"), 0);
+  run('location.hash="#layout="+sharedProject;restoreHash()');
+  assert.equal(run("JSON.stringify(serialize())"), run("savedProject"));
+  assert.equal(run('document.getElementById("level-select").children.length'), 2);
+});
+
+test("elevator shafts are placed on existing levels and copied into newly added levels atomically", async () => {
+  const { run, pointer } = await app();
+  run(`restore({version:3,rooms:[{id:1,size:"1x1",x:32,y:32}],placements:[],belts:[]});
+    addLevel();switchLevel(0);setTool({type:"room",size:"elevator"})`);
+  pointer("pointerdown", 48, 32);
+  assert.equal(run("projectLevels().every(level=>level.rooms.some(room=>isElevator(room)&&room.x===48&&room.y===32))"), true);
+  run("addLevel()");
+  assert.equal(run("rooms.length"), 1);
+  assert.equal(run("rooms[0].size"), "elevator");
+  assert.equal(run("new Set(projectLevels().flatMap(level=>level.rooms.map(room=>room.id))).size"),
+    run("projectLevels().reduce((sum,level)=>sum+level.rooms.length,0)"));
+  run("selected={type:'room',id:rooms[0].id};rotateSelected()");
+  assert.equal(run("projectLevels().every(level=>level.rooms.filter(isElevator).every(room=>room.rotation===1))"), true);
+  run(`switchLevel(1);placeRoom({size:"1x1",x:32,y:32,rotation:0});
+    placeRoom({size:"1x1",x:32,y:48,rotation:0});
+    switchLevel(0);setTool({type:"room",size:"elevator"});
+    globalThis.beforeBlockedShaft=JSON.stringify(serialize())`);
+  pointer("pointerdown", 32, 48);
+  assert.match(run('document.getElementById("status").textContent'), /Level 1/);
+  assert.equal(run("JSON.stringify(serialize())"), run("beforeBlockedShaft"));
+});
+
+test("the Elevator tool replaces an empty Station 1×1 without breaking its room connections", async () => {
+  const { run, pointer } = await app();
+  run(`rooms[0].name = "Central hub";
+    setTool({type:"room",size:"elevator"});
+    globalThis.beforeReplacement = JSON.stringify(serialize())`);
+  pointer("pointermove", 55, 39);
+  assert.match(run("statusEl.textContent"), /Click to replace the empty Station 1×1/);
+  assert.equal(run("JSON.stringify(serialize())"), run("beforeReplacement"));
+  pointer("pointerdown", 55, 39);
+  assert.deepEqual(JSON.parse(run("JSON.stringify(rooms[0])")),
+    { id: 1, size: "elevator", x: 48, y: 32, rotation: 0, name: "Central hub" });
+  assert.equal(run("rooms.length"), 3);
+  assert.equal(run("rooms.slice(1).every(room=>roomsConnect(rooms[0],room))"), true);
+  assert.equal(run("tileIsUsable(55,39)"), false);
+  assert.match(run("statusEl.textContent"), /replaced/);
+});
+
+test("an elevator replacement is atomic across levels and blocks machines and crossing belts", async () => {
+  const { run, pointer } = await app();
+  run(`restore({version:4,activeLevel:1,levels:[
+    {id:1,name:"Level 1",rooms:[{id:1,size:"1x1",x:48,y:32,name:"Lower"}],
+      placements:[{id:2,slug:"container",x:53,y:38,rotation:0}],belts:[]},
+    {id:2,name:"Level 2",rooms:[{id:3,size:"1x1",x:48,y:32,name:"Upper"},{id:4,size:"1x1",x:32,y:32}],
+      placements:[],belts:[{id:5,cells:[{x:47,y:39},{x:48,y:39}]}]},
+    {id:3,name:"Level 3",rooms:[],placements:[],belts:[]}
+  ]})`);
+  for (const [level, removeType, removeId] of [[1, "machine", 2], [2, "belt", 5]]) {
+    run(`setTool({type:"room",size:"elevator"})`);
+    const before = run("JSON.stringify(serialize())");
+    pointer("pointerdown", 55, 39);
+    assert.match(run("statusEl.textContent"), new RegExp(`Level ${level} is not empty`));
+    assert.equal(run("JSON.stringify(serialize())"), before);
+    run(`switchLevel(${level});selected={type:"${removeType}",id:${removeId}};deleteSelected();switchLevel(1)`);
+  }
+  run(`setTool({type:"room",size:"elevator"});rotateSelected()`);
+  pointer("pointerdown", 55, 39);
+  const shafts = JSON.parse(run("JSON.stringify(projectLevels().map(level=>level.rooms.find(isElevator)))"));
+  assert.deepEqual(shafts, [
+    { id: 1, size: "elevator", x: 48, y: 32, rotation: 1, name: "Lower" },
+    { id: 3, size: "elevator", x: 48, y: 32, rotation: 1, name: "Upper" },
+    { id: 6, size: "elevator", x: 48, y: 32, rotation: 1 }
+  ]);
+  assert.equal(run("projectLevels()[1].rooms[1].id"), 4);
+  const converted = run("JSON.stringify(serialize())");
+  run("restore(serialize())");
+  assert.equal(run("JSON.stringify(serialize())"), converted);
+});
+
+test("moving and deleting an elevator updates every level without dropping other-level contents", async () => {
+  const { run, pointer } = await app();
+  run(`restore({version:3,rooms:[{id:1,size:"1x1",x:32,y:32},
+    {id:2,size:"elevator",x:48,y:32,rotation:0}],placements:[],
+    belts:[{id:3,tier:2,cells:[{x:48,y:37},{x:48,y:38}]}]});
+    addLevel();placeRoom({size:"1x1",x:32,y:32,rotation:0});
+    belts.push({id:nextId++,cells:[{x:48,y:40}]});
+    placeRoom({size:"1x1",x:32,y:48,rotation:0});
+    switchLevel(0);globalThis.beforeMove=JSON.stringify(serialize());
+    globalThis.blockedMove=roomMovePlan(rooms.find(isElevator),32,48)`);
+  assert.match(run("blockedMove.problem"), /Level 1/);
+  assert.equal(run("JSON.stringify(serialize())"), run("beforeMove"));
+  run(`switchLevel(1);selected={type:"room",id:rooms.find(room=>room.x===32&&room.y===48).id};
+    deleteSelected();switchLevel(0)`);
+  pointer("pointerdown", 49, 33);
+  pointer("pointermove", 33, 49);
+  pointer("pointerup", 33, 49);
+  assert.equal(run("projectLevels().every(level=>level.rooms.some(room=>isElevator(room)&&room.x===32&&room.y===48))"), true);
+  assert.equal(run("belts[0].cells.map(cell=>cell.x+','+cell.y).join(';')"), "32,53;32,54");
+  run(`belts=[];selected={type:"room",id:rooms.find(isElevator).id};
+    globalThis.beforeDelete=JSON.stringify(serialize());deleteSelected()`);
+  assert.match(run('document.getElementById("status").textContent'), /Level 1/);
+  assert.equal(run("JSON.stringify(serialize())"), run("beforeDelete"));
+  run("switchLevel(1)");
+  assert.equal(run("belts[0].cells[0].x+','+belts[0].cells[0].y"), "32,56");
+  run("belts=[];switchLevel(0);selected={type:'room',id:rooms.find(isElevator).id};deleteSelected()");
+  assert.equal(run("projectLevels().some(level=>level.rooms.some(isElevator))"), false);
+});
+
+test("room connectivity can pass through another level but cannot be broken by deletion", async () => {
+  const { run } = await app();
+  run(`restore({version:3,rooms:[{id:1,size:"elevator",x:16,y:32},
+    {id:2,size:"1x1",x:32,y:32},{id:3,size:"elevator",x:48,y:32}],placements:[],belts:[]});
+    addLevel();globalThis.connectedProject=JSON.stringify(serialize())`);
+  assert.equal(run("rooms.length"), 2);
+  assert.equal(run("roomsConnect(rooms[0],rooms[1])"), false);
+  assert.equal(run("allRoomsConnected(rooms)"), true);
+  run("restore(JSON.parse(connectedProject));switchLevel(0);selected={type:'room',id:2};deleteSelected()");
+  assert.match(run('document.getElementById("status").textContent'), /Cannot remove/);
+  assert.equal(run("rooms.length"), 3);
+});
+
+test("invalid multilevel imports preserve the project and enforce aligned shafts and unique IDs", async () => {
+  const { run } = await app();
+  run(`restore({version:3,rooms:[{id:1,size:"elevator",x:32,y:32}],placements:[],belts:[]});
+    addLevel();globalThis.validProject=JSON.stringify(serialize())`);
+  for (const mutation of [
+    "bad.levels=[]",
+    "bad.levels[1].id=bad.levels[0].id",
+    "bad.levels[1].id=-1.5",
+    "bad.levels[1].id=Number.MIN_SAFE_INTEGER-1",
+    "bad.activeLevel=99",
+    "bad.levels[1].rooms=[]",
+    "bad.levels[1].rooms[0].x+=16",
+    "bad.levels[1].rooms[0].id=bad.levels[0].rooms[0].id",
+    "bad.levels[1].placements=[{id:10,slug:'container',x:34,y:34,rotation:0}]",
+    "bad.levels[1].belts=[{id:10,cells:[{x:34,y:34}]}]"
+  ]) {
+    run(`globalThis.bad=JSON.parse(validProject);${mutation}`);
+    assert.throws(() => run("restore(bad)"));
+    assert.equal(run("JSON.stringify(serialize())"), run("validProject"));
+  }
+});
+
+test("the docked ship stays inside the dock and rotates with it", async () => {
+  const { run } = await app();
+  run("globalThis.nodes=node=>[node,...node.children.flatMap(nodes)]");
+  for (let rotation = 0; rotation < 4; rotation++) {
+    run(`restore({version:3,rooms:[{id:1,size:"dock",x:48,y:32,rotation:${rotation}}],
+      placements:[],belts:[]});selected={type:"room",id:1};
+      globalThis.beforeDrawing=JSON.stringify(serialize());draw()`);
+    const ship = run('nodes(symbols).find(n=>n.attributes["data-symbol"]==="ship")');
+    assert.equal(ship.tagName, "svg");
+    const [x, y, width, height] = ["x", "y", "width", "height"].map(key => Number(ship.attributes[key]));
+    assert.ok(x >= 0 && y >= 0 && width > 0 && height > 0 && x + width <= 16 && y + height <= 16);
+    assert.match(run('symbols.children.find(n=>nodes(n).some(child=>child.attributes["data-symbol"]==="ship")).attributes.transform'),
+      new RegExp(`rotate\\(${rotation * 90}\\)`));
+    assert.equal(run("JSON.stringify(serialize())"), run("beforeDrawing"));
+  }
+});
+
+test("control center draws a circular body and entrance in each room orientation", async () => {
+  const { run } = await app();
+  run(`globalThis.nodes=node=>[node,...node.children.flatMap(nodes)];
+    globalThis.arcs=[];ctx.arc=(...args)=>arcs.push(args)`);
+  for (let rotation = 0; rotation < 4; rotation++) {
+    run(`restore({version:3,rooms:[{id:1,size:"control-center",x:48,y:32,rotation:${rotation}}],
+      placements:[],belts:[]});globalThis.beforeDrawing=JSON.stringify(serialize());arcs=[];draw()`);
+    assert.equal(run("arcs.some(([, , , start, end])=>end-start>Math.PI)"), true);
+    assert.equal(run('nodes(symbols).filter(n=>n.attributes["data-symbol"]==="control-center").length'), 1);
+    assert.equal(run('nodes(symbols).filter(n=>n.attributes["data-symbol"]==="control-entrance").length'), 1);
+    assert.match(run('symbols.children.find(n=>nodes(n).some(child=>child.attributes["data-symbol"]==="control-center")).attributes.transform'),
+      new RegExp(`rotate\\(${rotation * 90}\\)`));
+    assert.equal(run("JSON.stringify(serialize())"), run("beforeDrawing"));
+  }
+});
+
 test("selected machines toggle on click but remain draggable", async () => {
   const { run, pointer } = await app();
   run('restore({version:2,rooms:[{id:1,size:"1x1",x:48,y:32}],placements:[{id:2,slug:"assembler",x:50,y:34,rotation:0}]})');
@@ -682,8 +1298,10 @@ test("selected machines toggle on click but remain draggable", async () => {
   assert.equal(run("placements[0].x"), 51);
   assert.equal(run("placements[0].y"), 35);
   pointer("pointerdown", 60, 44);
+  pointer("pointerup", 60, 44);
   assert.equal(run("selected.type"), "room");
   pointer("pointerdown", 60, 44);
+  pointer("pointerup", 60, 44);
   assert.equal(run("selected"), null);
 });
 
@@ -708,7 +1326,7 @@ test("recipes are per-machine, machine-compatible, clearable, and persistent", a
   assert.equal(run("placements[1].recipe"), "Cobalt Plates Ore Refining");
   assert.equal(run('document.getElementById("recipe-select").children.length'),
     run('recipes.filter(r=>r.machine==="refinery").length + 1'));
-  run('document.getElementById("save").listeners.click(); assignRecipe(""); document.getElementById("load").listeners.click()');
+  run('globalThis.savedProject=JSON.stringify(serialize()); assignRecipe(""); restore(JSON.parse(savedProject))');
   assert.equal(run("placements[0].recipe"), "Hull Plate Titanium Crafting");
   assert.equal(run("placements[1].recipe"), "Cobalt Plates Ore Refining");
   run('selected={type:"machine",id:2}; assignRecipe("")');
@@ -802,7 +1420,7 @@ test("single-tile belts can be placed, turned, saved, and restored", async () =>
   assert.equal(run("belts[0].cells[0].direction"), 1);
   run("rotateSelected(); restore(serialize())");
   assert.equal(run("belts[0].cells[0].direction"), 2);
-  run('document.getElementById("save").listeners.click();document.getElementById("clear").listeners.click();document.getElementById("load").listeners.click()');
+  run('globalThis.savedProject=JSON.stringify(serialize());document.getElementById("clear").listeners.click();restore(JSON.parse(savedProject))');
   assert.equal(run("belts[0].cells.length"), 1);
   assert.equal(run("belts[0].cells[0].direction"), 2);
 });
@@ -855,7 +1473,7 @@ test("R turns only the belt tile under the cursor and facings persist", async ()
   assert.equal(run("belts[0].cells.map((c,i)=>beltDirection(belts[0].cells,i)).join(',')"), "0,1,0");
   run("restore(serialize())");
   assert.equal(run("belts[0].cells[1].direction"), 1);
-  run('document.getElementById("save").listeners.click(); belts[0].cells[1].direction=2; document.getElementById("load").listeners.click()');
+  run('globalThis.savedProject=JSON.stringify(serialize()); belts[0].cells[1].direction=2; restore(JSON.parse(savedProject))');
   assert.equal(run("belts[0].cells[1].direction"), 1);
   run("rotateSelected(); rotateSelected(); rotateSelected()");
   assert.equal(run("belts[0].cells[1].direction"), 0);
@@ -971,11 +1589,11 @@ test("belt collisions apply to machine placement, room deletion, and room rotati
     belts:[{id:2,cells:[{x:70,y:34},{x:71,y:34}]}]})`);
   assert.equal(run('canPlace(getMachine("assembler"),68,33)'), false);
   run('selected={type:"room",id:1}; rotateSelected()');
-  assert.equal(run("rooms[0].rotation"), 0);
+  assert.equal(run("rooms[0].rotation"), 1);
   run('document.getElementById("delete").listeners.click()');
   assert.equal(run("rooms.length"), 1);
   run('selected={type:"belt",id:2}; document.getElementById("delete").listeners.click(); selected={type:"room",id:1}; rotateSelected()');
-  assert.equal(run("rooms[0].rotation"), 1);
+  assert.equal(run("rooms[0].rotation"), 2);
   run('document.getElementById("clear").listeners.click()');
   assert.equal(run("belts.length"), 0);
 });
@@ -1270,6 +1888,34 @@ test("starting beside a unique belt endpoint attaches the draft immediately", as
   }
 });
 
+test("mining drone bays connect, toggle ports and round-trip in every orientation", async () => {
+  const { run, pointer } = await app();
+  for (const tier of [1, 2]) {
+    for (let rotation = 0; rotation < 4; rotation++) {
+      run(`globalThis.bay = {id:2,size:"mining-drones-mk-${tier}",rotation:${rotation},
+          x:${[48, 32, 48, 64][rotation]},y:${[48, 32, 16, 32][rotation]}};
+        globalThis.port = dockPortTiles(bay)[0];
+        globalThis.inward = [[0,1],[-1,0],[0,-1],[1,0]][${rotation}];
+        globalThis.cell = {x:port.x-inward[0],y:port.y-inward[1]};
+        globalThis.neighbor = {x:cell.x-inward[0],y:cell.y-inward[1]};
+        restore({version:3,rooms:[{id:1,size:"1x1",x:48,y:32},bay],placements:[],
+          belts:[{id:3,cells:[cell,neighbor]}]});
+        globalThis.nodes = node => [node,...node.children.flatMap(nodes)];`);
+      assert.equal(run("portConnection(cell,neighbor).room.id"), 2);
+      assert.equal(run("tileIsUsable(port.x,port.y)"), false);
+      assert.equal(run("canPlace(getMachine('container'),bay.x+6,bay.y+6)"), false);
+      assert.equal(run('nodes(symbols).filter(n=>n.attributes["data-symbol"]==="mining-drone").length'), 2);
+      const port = JSON.parse(run("JSON.stringify(port)"));
+      pointer("pointerdown", port.x, port.y);
+      assert.equal(run("portConnection(cell,neighbor)"), null);
+      run("globalThis.savedBay=JSON.stringify(serialize());restore(JSON.parse(savedBay))");
+      assert.equal(run("JSON.stringify(serialize())"), run("savedBay"));
+      assert.equal(run("dockPortTiles(rooms[1]).length"), 2);
+      assert.equal(run("portConnection(cell,neighbor)"), null);
+    }
+  }
+});
+
 test("dock ports connect belts to machines in all four orientations", async () => {
   const { run } = await app();
   for (let rotation = 0; rotation < 4; rotation++) {
@@ -1379,7 +2025,7 @@ test("hovering belts shows per-tile flow, target and unknown contributions", asy
   assert.match(run("canvas.title"),/Belt flow: 30\/min/);
   assert.match(run("canvas.title"),/Ore: 30\/min/);
   assert.match(run("canvas.title"),/Target: 60\/min/);
-  assert.match(run("canvas.title"),/provisional/);
+  assert.match(run("canvas.title"),/Mk1 belt capacity: 60\/min/);
   run('delete placements[0].recipe;delete placements[2].recipe;draw()');
   pointer("pointermove",40,40);
   assert.match(run("canvas.title"),/Belt flow: unknown/);
@@ -1655,13 +2301,17 @@ test("splitters preserve per-item contributions and respect fixed port roles", a
   run(`recipes.find(r=>r.name==="Test source").outputs=[{item:"ore",per_min:"60/min"},{item:"water",per_min:"12/min"}];
     restore({version:3,rooms:[{id:1,size:"2x2",x:32,y:32}],
       placements:[{id:2,slug:"refinery",x:40,y:34,rotation:0,recipe:"Test source"},
-        {id:3,slug:"splitter-mk-1",x:41,y:40,rotation:0}],
-      belts:[{id:4,cells:[{x:41,y:37},{x:41,y:38},{x:41,y:39}]},
+        {id:3,slug:"splitter-mk-2",x:41,y:40,rotation:0}],
+      belts:[{id:4,tier:2,cells:[{x:41,y:37},{x:41,y:38},{x:41,y:39}]},
         {id:5,cells:[{x:42,y:40},{x:43,y:40},{x:44,y:40}]},
         {id:6,cells:[{x:40,y:40},{x:39,y:40},{x:38,y:40}]}]});`);
   assert.equal(run('beltFlow.get("43,40").rates.get("ore")'),30);
   assert.equal(run('beltFlow.get("43,40").rates.get("water")'),6);
-  run("belts[2].cells.reverse();draw()");
+  assert.equal(run('beltFlow.get("41,38").load'),"below");
+  run('placements[1].slug="splitter-mk-1";draw()');
+  assert.equal(run('beltFlow.get("43,40").rates.get("ore")'),25);
+  assert.equal(run('beltFlow.get("43,40").rates.get("water")'),5);
+  run('placements[1].slug="splitter-mk-2";belts[2].cells.reverse();draw()');
   assert.equal(run('beltFlow.get("43,40").total'),72);
   assert.equal(run('beltFlow.get("39,40").unknown'),true);
   run("belts[0].cells.reverse();draw()");
@@ -1719,4 +2369,501 @@ test("v3 restore validates belts and recipes atomically, and older layouts still
   run('restore({version:1,station:"1x1",placements:[{slug:"refinery",x:2,y:2,rotation:0}]})');
   assert.equal(run("placements[0].x"), 50);
   assert.equal(run("belts.length"), 0);
+});
+
+test("belt tiers draw, persist, set capacity, and keep differently tiered routes separate", async () => {
+  const { run, pointer } = await app();
+  run('restore({version:3,rooms:[{id:1,size:"1x1",x:48,y:32}],placements:[],belts:[]})');
+  run('document.getElementById("belt-tier").listeners.change({target:{value:"2"}})');
+  assert.equal(run("tool.type"), "select");
+  run('document.getElementById("belt").listeners.click()');
+  assert.equal(run("tool.type"), "belt");
+  pointer("pointerdown", 52, 34); pointer("pointerup", 52, 34);
+  pointer("pointermove", 55, 34); pointer("pointerdown", 55, 34); pointer("pointerup", 55, 34);
+  assert.equal(run("belts[0].tier"), 2);
+  assert.equal(run('beltFlow.get("53,34").capacity'), 120);
+  assert.equal(run('symbols.children.flatMap(g=>[g,...g.children]).find(n=>n.attributes["data-symbol"]==="belt-arrow").attributes["data-tier"]'), "2");
+  run('document.getElementById("belt-tier").listeners.change({target:{value:"1"}})');
+  pointer("pointerdown", 49, 34); pointer("pointerup", 49, 34);
+  pointer("pointermove", 52, 34); pointer("pointerdown", 52, 34); pointer("pointerup", 52, 34);
+  assert.equal(run("belts.length"), 2);
+  assert.equal(run("belts[0].cells.length"), 4);
+  assert.equal(run('JSON.stringify(belts[1].cells.map(c=>c.x))'), "[49,50,51]");
+  assert.equal(run("belts[1].tier"), undefined);
+  assert.equal(run('beltFlow.get("50,34").capacity'), 60);
+  run('selected={type:"belt",id:belts[1].id};updateDetails()');
+  assert.equal(run('document.getElementById("belt-tier-control").hidden'), false);
+  run('document.getElementById("selected-belt-tier").listeners.change({target:{value:"3"}})');
+  assert.equal(run("belts[1].tier"), 3);
+  const saved = run("JSON.stringify(serialize())");
+  run(`restore(${saved})`);
+  assert.equal(run("belts.map(b=>b.tier).join()"), "2,3");
+  run('document.getElementById("selected-belt-tier").listeners.change({target:{value:"1"}})');
+  assert.equal(run('selected'), null);
+  run('selected={type:"belt",id:belts[1].id};document.getElementById("selected-belt-tier").listeners.change({target:{value:"1"}})');
+  assert.equal(run('"tier" in belts[1]'), false);
+  for (const belt of ['{id:2,tier:4,cells:[{x:50,y:34}]}', '{id:2,kind:"underground",tier:4,cells:[{x:50,y:34},{x:52,y:34}]}']) {
+    assert.throws(() => run(`restore({version:3,rooms:[{id:1,size:"1x1",x:48,y:32}],placements:[],belts:[${belt}]})`), /Invalid belt tier/);
+  }
+});
+
+test("enrichment chamber is 7x7 with three ports per side and assignable recipes", async () => {
+  const { run } = await app();
+  assert.equal(run('machineFootprint(getMachine("enrichment-chamber")).join("x")'), "7x7");
+  assert.equal(run('JSON.stringify(footprintCells(getMachine("enrichment-chamber")).filter(([x,y])=>y===0).map(([x])=>x))'), "[1,3,5]");
+  assert.equal(run('placementPorts(getMachine("enrichment-chamber")).length'), 12);
+  run(`restore({version:3,rooms:[{id:1,size:"1x1",x:48,y:32}],
+    placements:[{id:2,slug:"enrichment-chamber",x:50,y:34,rotation:0,recipe:"Enriched Cobalt Ore Enriched Ore"}],belts:[]})`);
+  assert.equal(run("recipeForPlacement(placements[0]).machine"), "enrichment-chamber");
+});
+
+test("build cost totals placed machines, belt tiles by tier, and underground pairs", async () => {
+  const { run } = await app();
+  assert.equal(run('document.getElementById("build-cost").textContent'), "Nothing placed");
+  run(`restore({version:3,rooms:[{id:1,size:"2x2",x:32,y:32}],
+    placements:[{id:2,slug:"assembler",x:36,y:36,rotation:0},{id:3,slug:"refinery",x:44,y:36,rotation:0},
+      {id:4,slug:"research",x:50,y:36,rotation:0}],
+    belts:[{id:5,cells:[{x:36,y:50},{x:37,y:50},{x:38,y:50}]},{id:6,tier:2,cells:[{x:36,y:52},{x:37,y:52}]},
+      {id:7,kind:"underground",cells:[{x:40,y:50},{x:44,y:50}]}]})`);
+  const { totals, unknown, pairs } = JSON.parse(run(
+    "const c=buildCostSummary();JSON.stringify({totals:Object.fromEntries(c.totals),unknown:Object.fromEntries(c.unknown),pairs:c.pairs})"));
+  assert.deepEqual(totals, { "Lightweight Frames": 7, "Capacitor": 2, "Basic Motor": 13, "Magnetic Coils": 5, "Servomotor": 2 });
+  assert.deepEqual(unknown, { "Materials Research": 1 });
+  assert.equal(pairs, 1);
+  const el = 'document.getElementById("build-cost")';
+  assert.equal(run(`${el}.children[0].textContent`), "3 machines · 5 belt tiles (Mk1 3, Mk2 2) · 1 underground pair");
+  assert.equal(run(`${el}.children[1].children[0].textContent`), "Basic Motor ×13");
+  assert.equal(run(`${el}.children[2].textContent`), "Cost unknown: Materials Research ×1");
+});
+
+test("splitter output ports keep the full hit area and double-click selects machines over ports", async () => {
+  const { run, pointerAt } = await app();
+  run(`restore({version:3,rooms:[{id:1,size:"1x1",x:32,y:32}],
+    placements:[{id:2,slug:"splitter-mk-1",x:34,y:34,rotation:0},{id:3,slug:"assembler",x:38,y:34,rotation:0}],belts:[]})`);
+  const hit = (x, y) => run(`JSON.stringify(portAtPoint({x:${x},y:${y}})?.key ?? null)`);
+  assert.equal(hit(34 * 16 + 8, 552), "null");
+  assert.equal(hit(34 * 16 + 11, 552), '"0,0,east"');
+  assert.equal(hit(552, 34 * 16 + 1), '"0,0,north"');
+  const [px, py] = JSON.parse(run(`(() => { const p = placementPorts(getMachine("assembler"))[0];
+    const o = {north:[0,-0.4],east:[0.4,0],south:[0,0.4],west:[-0.4,0]}[p.side];
+    return JSON.stringify([(38 + p.x + 0.5 + o[0]) * 16, (34 + p.y + 0.5 + o[1]) * 16]); })()`));
+  assert.notEqual(run(`portAtPoint({x:${px},y:${py}})`), null);
+  pointerAt("pointerdown", px, py); pointerAt("pointerup", px, py);
+  pointerAt("pointerdown", px, py); pointerAt("pointerup", px, py);
+  pointerAt("dblclick", px, py);
+  assert.equal(run('JSON.stringify(selected)'), '{"type":"machine","id":3}');
+  assert.equal(run("placements[1].disabledPorts"), undefined);
+});
+
+test("double-clicking a room names it, draws a watermark, and persists the name", async () => {
+  const { run, pointer } = await app();
+  run(`Object.assign(document.getElementById("room-name-dialog"),{
+      showModal(){this.open=true;}, close(value){this.open=false;if(value!==undefined)this.returnValue=value;this.listeners.close?.();}
+    });
+    document.getElementById("room-name-input").select=()=>{};
+    restore({version:3,rooms:[{id:1,size:"1x1",x:32,y:32}],placements:[],belts:[]});
+    setTool({type:"select"});`);
+  pointer("dblclick", 36, 36);
+  assert.equal(run('document.getElementById("room-name-dialog").open'), true);
+  run(`document.getElementById("room-name-input").value="  Hull   plating ";
+    document.getElementById("room-name-form").listeners.submit({preventDefault(){}})`);
+  assert.equal(run("rooms[0].name"), "Hull plating");
+  assert.match(run(`document.getElementById("selection-details").textContent`), /^“Hull plating” — /);
+  assert.equal(run("serialize().rooms[0].name"), "Hull plating");
+  assert.throws(() => run(`restore({version:3,rooms:[{id:1,size:"1x1",x:32,y:32,name:5}],placements:[],belts:[]})`), /Invalid room name/);
+  run(`restore({version:3,rooms:[{id:1,size:"1x1",x:32,y:32,name:"  "}],placements:[],belts:[]})`);
+  assert.equal(run('"name" in rooms[0]'), false);
+});
+
+test("the room name dialog deletes empty rooms but protects contents and connections", async () => {
+  const { run, pointer } = await app();
+  run(`roomNameDialog.showModal = () => { roomNameDialog.open = true; };
+    roomNameDialog.close = () => { roomNameDialog.open = false; };
+    roomNameInput.select = () => {};
+    restore({version:3,rooms:[{id:1,size:"1x1",x:16,y:32},{id:2,size:"1x1",x:32,y:32},
+      {id:3,size:"1x1",x:48,y:32}],placements:[{id:4,slug:"container",x:18,y:34,rotation:0}],belts:[]})`);
+  pointer("dblclick", 22, 38);
+  assert.equal(run("roomNameDelete.hidden"), true);
+  assert.match(run("roomNameDeleteStatus.textContent"), /supports machines or belts/);
+  run('document.getElementById("room-name-cancel").listeners.click()');
+  pointer("dblclick", 38, 38);
+  assert.equal(run("roomNameDelete.hidden"), false);
+  assert.equal(run("roomNameDelete.disabled"), true);
+  assert.match(run("roomNameDeleteStatus.textContent"), /connects other rooms/);
+  run('document.getElementById("room-name-cancel").listeners.click()');
+  pointer("dblclick", 54, 38);
+  assert.equal(run("roomNameDelete.disabled"), false);
+  run("roomNameDelete.listeners.click()");
+  assert.equal(run("roomNameDialog.open"), false);
+  assert.equal(run("rooms.map(room=>room.id).join(',')"), "1,2");
+  assert.equal(run("placements[0].id"), 4);
+});
+
+test("the room name dialog checks every elevator level and removes an empty shaft together", async () => {
+  const { run, pointer } = await app();
+  run(`roomNameDialog.showModal = () => { roomNameDialog.open = true; };
+    roomNameDialog.close = () => { roomNameDialog.open = false; };
+    roomNameInput.select = () => {};
+    restore({version:3,rooms:[{id:1,size:"elevator",x:48,y:32}],placements:[],belts:[]});
+    addLevel();
+    belts.push({id:nextId++,cells:[{x:48,y:37}]});
+    switchLevel(0)`);
+  pointer("dblclick", 55, 39);
+  assert.equal(run("roomNameDelete.hidden"), true);
+  assert.match(run("roomNameDeleteStatus.textContent"), /belts on Level 1/);
+  run(`document.getElementById("room-name-cancel").listeners.click();
+    switchLevel(1); selected={type:"belt",id:belts[0].id}; deleteSelected(); switchLevel(0)`);
+  pointer("dblclick", 55, 39);
+  assert.equal(run("roomNameDelete.textContent"), "Delete elevator");
+  assert.equal(run("roomNameDelete.hidden"), false);
+  assert.equal(run("roomNameDelete.disabled"), false);
+  assert.match(run("roomNameDeleteStatus.textContent"), /every level/);
+  run("roomNameDelete.listeners.click()");
+  assert.equal(run("roomNameDialog.open"), false);
+  assert.equal(run("projectLevels().length"), 2);
+  assert.equal(run("projectLevels().every(level=>level.rooms.length===0)"), true);
+});
+
+const MOCK_IMPORT_DIALOG = `Object.assign(roomImportDialog,{showModal(){this.open=true;},
+  close(value){this.open=false;if(value!==undefined)this.returnValue=value;this.listeners.close?.();}});`;
+
+test("layout import keeps a loading dialog open until the layout is loaded", async () => {
+  const { run } = await app();
+  run(`${MOCK_IMPORT_DIALOG}
+    globalThis.importingLayout=document.getElementById("import-file").listeners.change({target:{
+    files:[{name:"big.json",text:()=>new Promise(resolve=>globalThis.releaseLayout=resolve)}],value:"big.json"}})`);
+  assert.equal(run("roomImportDialog.open"), true);
+  assert.equal(run('document.getElementById("room-import-title").textContent'), "Importing layout…");
+  assert.equal(run('document.getElementById("room-import-actions").hidden'), true);
+  assert.equal(run('document.getElementById("room-import-spinner").hidden'), false);
+  assert.match(run("statusEl.textContent"), /Loading “big\.json”/);
+  await run(`releaseLayout(JSON.stringify({version:3,rooms:[{id:7,size:"2x2",x:48,y:32}],placements:[],belts:[]}));
+    importingLayout`);
+  assert.equal(run("roomImportDialog.open"), false);
+  assert.equal(run("rooms[0].id"), 7);
+  assert.equal(run("statusEl.textContent"), "Layout imported");
+
+  await run(`globalThis.importingLayout=document.getElementById("import-file").listeners.change({target:{
+    files:[{name:"bad.json",text:async()=>"{"}],value:"bad.json"}});importingLayout`);
+  assert.equal(run("roomImportDialog.open"), false);
+  assert.match(run("statusEl.textContent"), /Import failed/);
+  assert.equal(run("rooms[0].id"), 7);
+});
+
+test("reset restores the starter rooms after clearing", async () => {
+  const { run } = await app();
+  const starter = run("JSON.stringify(serialize())");
+  run('document.getElementById("clear").listeners.click()');
+  assert.equal(run("rooms.length"), 0);
+  await run('document.getElementById("reset").listeners.click()');
+  assert.equal(run("JSON.stringify(serialize())"), starter);
+  assert.deepEqual(JSON.parse(run("JSON.stringify(rooms.map(room=>room.size))")), ["1x1", "dock", "control-center"]);
+  assert.match(run("statusEl.textContent"), /reset/i);
+});
+
+test("room files export the selected room and replace an empty selected room in place", async () => {
+  const { run } = await app();
+  run(MOCK_IMPORT_DIALOG);
+  assert.equal(run('document.getElementById("room-import").disabled'), true);
+  assert.equal(run('document.getElementById("room-export").disabled'), true);
+  run(`restore({version:3,rooms:[{id:1,size:"1x1",x:32,y:32,name:"Plates"},
+      {id:5,size:"1x1",x:48,y:32}],
+      placements:[{id:2,slug:"assembler",x:34,y:34,rotation:0,recipe:"Hull Plate Titanium Crafting",disabledPorts:["0,1,west"]}],
+      belts:[{id:3,tier:2,cells:[{x:40,y:35},{x:41,y:35},{x:42,y:35,direction:1}]}]});
+    selected={type:"room",id:1};updateDetails();
+    globalThis.downloads=[]; globalThis.URL={createObjectURL(blob){globalThis.roomBlob=blob;return "blob:room";},revokeObjectURL(){}};
+    globalThis.setTimeout=callback=>callback();
+    globalThis.originalCreateElement=document.createElement;
+    document.createElement=()=>({click(){downloads.push(this.download);}});
+    document.getElementById("room-export").listeners.click()`);
+  assert.equal(run('document.getElementById("room-import").disabled'), false);
+  assert.equal(run("downloads[0]"), "plates.room.json");
+  const exported = JSON.parse(await run("roomBlob.text()"));
+  assert.equal(run(`parseRoomTemplate(${JSON.stringify(exported)}).placements.length`), 1);
+  assert.deepEqual(exported.placements[0], { slug: "assembler", x: 2, y: 2, rotation: 0,
+    recipe: "Hull Plate Titanium Crafting", disabledPorts: ["0,1,west"] });
+  run(`document.createElement=originalCreateElement;
+    selected={type:"room",id:5};updateDetails();
+    document.getElementById("room-import-file").click=()=>{};
+    document.getElementById("room-import").listeners.click()`);
+  run(`globalThis.releaseExported=null;
+    globalThis.importing=document.getElementById("room-import-file").listeners.change({target:{
+    files:[{name:"plates.room.json",text:()=>new Promise(resolve=>releaseExported=resolve)}],value:"room.json"}})`);
+  assert.equal(run("roomImportDialog.open"), true);
+  assert.equal(run('document.getElementById("room-import-actions").hidden'), true);
+  assert.match(run('document.getElementById("room-import-warning").textContent'), /Loading “plates\.room\.json”/);
+  assert.match(run("statusEl.textContent"), /Loading/);
+  assert.equal(run("rooms[1].name"), undefined);
+  await run(`releaseExported(${JSON.stringify(JSON.stringify(exported))});importing`);
+  assert.equal(run("rooms.length"), 2);
+  assert.equal(run("rooms[1].id"), 5);
+  assert.equal(run("rooms[1].name"), "Plates");
+  assert.equal(run("placements.length"), 2);
+  assert.equal(run("placements[1].x"), 50);
+  assert.equal(run("placements[1].recipe"), "Hull Plate Titanium Crafting");
+  assert.equal(run("belts[1].tier"), 2);
+  assert.equal(run("belts[1].cells[2].direction"), 1);
+  assert.equal(run("roomImportDialog.open"), false);
+  assert.match(run("statusEl.textContent"), /Room replaced/);
+  assert.equal(run("selected.id"), 5);
+  run('setTool({type:"select"})');
+  assert.equal(run('document.getElementById("room-import").disabled'), true);
+  assert.equal(run('document.getElementById("room-export").disabled'), true);
+  assert.throws(() => run(`parseRoomTemplate({format:"main-sequence-room",version:1,name:"Bad",room:{size:"1x1",rotation:0},
+    placements:[{slug:"assembler",x:-3,y:0,rotation:0}],belts:[]})`), /do not fit/);
+});
+
+test("occupied room imports confirm before deleting contents and cancellation preserves the layout", async () => {
+  const { run } = await app();
+  run(`${MOCK_IMPORT_DIALOG}
+    document.getElementById("room-import-file").click=()=>{};
+    restore({version:3,rooms:[{id:1,size:"1x1",x:32,y:32}],
+      placements:[{id:2,slug:"container",x:34,y:34,rotation:0}],
+      belts:[{id:3,cells:[{x:40,y:40}]}]});
+    selected={type:"room",id:1};updateDetails();
+    globalThis.replacement={format:"main-sequence-room",version:1,name:"Empty room",
+      room:{size:"1x1",rotation:0},placements:[],belts:[]}`);
+  const before = run("JSON.stringify(serialize())");
+  const readFile = () => run(`document.getElementById("room-import-file").listeners.change({target:{
+    files:[{text:async()=>JSON.stringify(replacement)}],value:"room.json"}})`);
+  run('document.getElementById("room-import").listeners.click()');
+  await readFile();
+  assert.equal(run("roomImportDialog.open"), true);
+  assert.equal(run('document.getElementById("room-import-actions").hidden'), false);
+  assert.match(run('document.getElementById("room-import-warning").textContent'), /1 machine.*1 belt/);
+  assert.equal(run("JSON.stringify(serialize())"), before);
+  run('window.listeners.keydown({key:"Delete",preventDefault(){throw new Error("Keyboard edits must be blocked")}})');
+  run('document.getElementById("room-import-cancel").listeners.click()');
+  assert.equal(run("JSON.stringify(serialize())"), before);
+  assert.match(run("statusEl.textContent"), /cancelled/);
+  run('document.getElementById("room-import").listeners.click()');
+  await readFile();
+  run(`globalThis.requestAnimationFrame=callback=>{globalThis.paintLoading={
+      open:roomImportDialog.open,actions:document.getElementById("room-import-actions").hidden,
+      text:document.getElementById("room-import-warning").textContent};callback();};
+    globalThis.setTimeout=callback=>callback();
+    globalThis.escape={defaultPrevented:false,preventDefault(){this.defaultPrevented=true;}};
+    globalThis.submitting=document.getElementById("room-import-form").listeners.submit({preventDefault(){}})`);
+  assert.equal(run("escape.defaultPrevented||(roomImportDialog.listeners.cancel(escape),escape.defaultPrevented)"), true);
+  await run("submitting");
+  assert.deepEqual(JSON.parse(run("JSON.stringify(paintLoading)")),
+    { open: true, actions: true, text: "Loading “Empty room” into the selected room…" });
+  assert.equal(run("roomImportDialog.open"), false);
+  assert.equal(run("rooms[0].id"), 1);
+  assert.equal(run("placements.length+belts.length"), 0);
+});
+
+test("room replacement rejects invalid fits, crossing belts, and stale asynchronous targets atomically", async () => {
+  const { run } = await app();
+  run(`${MOCK_IMPORT_DIALOG}
+    restore({version:3,rooms:[{id:1,size:"1x1",x:32,y:32},{id:2,size:"1x1",x:48,y:32}],
+    placements:[],belts:[{id:3,cells:[{x:47,y:39},{x:48,y:39}]}]});
+    selected={type:"room",id:1};
+    globalThis.emptyTemplate={format:"main-sequence-room",version:1,name:"Empty",
+      room:{size:"1x1",rotation:0},placements:[],belts:[]}`);
+  let before = run("JSON.stringify(serialize())");
+  assert.throws(() => run("applyRoomImport(roomImportTarget(),emptyTemplate)"), /crossing the room boundary/);
+  assert.equal(run("JSON.stringify(serialize())"), before);
+  run('belts=[]');
+  before = run("JSON.stringify(serialize())");
+  assert.throws(() => run('applyRoomImport(roomImportTarget(),{...emptyTemplate,room:{size:"2x2",rotation:0}})'), /overlapping/);
+  assert.equal(run("JSON.stringify(serialize())"), before);
+  run(`document.getElementById("room-import-file").click=()=>{};
+    document.getElementById("room-import").listeners.click();
+    globalThis.releaseRoomFile=null;
+    globalThis.readingRoom=document.getElementById("room-import-file").listeners.change({target:{
+      files:[{text:()=>new Promise(resolve=>releaseRoomFile=resolve)}],value:"room.json"}});
+    selected={type:"room",id:2};
+    releaseRoomFile(JSON.stringify(emptyTemplate))`);
+  await run("readingRoom");
+  assert.match(run("statusEl.textContent"), /selection or layout changed/);
+  assert.equal(run("roomImportDialog.open"), false);
+  assert.equal(run("JSON.stringify(serialize())"), before);
+});
+
+test("room imports keep elevator shafts aligned and preserve other levels' supported items", async () => {
+  const { run } = await app();
+  run(`restore({version:3,rooms:[{id:1,size:"1x1",x:48,y:32}],placements:[],belts:[]});
+    addLevel();switchLevel(0);selected={type:"room",id:1};
+    globalThis.liftTemplate={format:"main-sequence-room",version:1,name:"Lift",
+      room:{size:"elevator",rotation:1},placements:[],belts:[]};
+    applyRoomImport(roomImportTarget(),liftTemplate)`);
+  assert.equal(run("projectLevels().every(level=>level.rooms.length===1&&level.rooms[0].size==='elevator'&&level.rooms[0].rotation===1)"), true);
+  run(`switchLevel(1);belts.push({id:nextId++,cells:[{x:48,y:37}]});
+    switchLevel(0);selected={type:"room",id:1};
+    globalThis.normalTemplate={...liftTemplate,room:{size:"1x1",rotation:0}}`);
+  const before = run("JSON.stringify(serialize())");
+  assert.throws(() => run("applyRoomImport(roomImportTarget(),normalTemplate)"), /Invalid belt/);
+  assert.equal(run("JSON.stringify(serialize())"), before);
+});
+
+test("spaceport expansions snap to lateral half-block slots in every orientation and cannot orphan", async () => {
+  const { run, pointer } = await app();
+  for (let rotation = 0; rotation < 4; rotation++) {
+    run(`restore({version:3,rooms:[{id:1,size:"spaceport",x:48,y:32,rotation:${rotation}}],placements:[],belts:[]});
+      setTool({type:"room",size:"spaceport-expansion"})`);
+    const sites = rotation % 2 ? [[48, 24], [48, 48]] : [[40, 32], [64, 32]];
+    for (const [x, y] of sites) {
+      pointer("pointerdown", x + 1, y + 1);
+      assert.equal(run(`rooms.some(room=>isSpaceportExpansion(room)&&room.x===${x}&&room.y===${y})`), true);
+    }
+    assert.equal(run("rooms.length"), 3);
+    assert.equal(run("rooms.slice(1).every(room=>roomsConnect(rooms[0],room))"), true);
+    assert.equal(run("roomsConnect(rooms[1],rooms[2])"), false);
+    assert.equal(run("canPlace(getMachine('container'),52,36)"), false);
+    assert.equal(run("canPlace(getMachine('container'),rooms[1].x+2,rooms[1].y+2)"), false);
+    const before = run("JSON.stringify(serialize())");
+    run("restore(serialize())");
+    assert.equal(run("JSON.stringify(serialize())"), before);
+    run('selected={type:"room",id:1};deleteSelected()');
+    assert.equal(run("JSON.stringify(serialize())"), before);
+  }
+  assert.throws(() => run('restore({version:3,rooms:[{id:1,size:"spaceport-expansion",x:40,y:32}],placements:[],belts:[]})'), /not connected/);
+  assert.equal(run('roomsConnect({size:"spaceport-expansion",x:40,y:32},{size:"1x1",x:48,y:32})'), false);
+});
+
+test("spaceports show their extra crane and half-width expansions in both views without belt ports", async () => {
+  const { run } = await app();
+  run(`restore({version:3,rooms:[{id:1,size:"spaceport",x:48,y:32},
+    {id:2,size:"spaceport-expansion",x:40,y:32}],placements:[],belts:[]});
+    globalThis.nodes=node=>[node,...node.children.flatMap(nodes)]`);
+  for (const source of ["symbols", "isoView"]) {
+    run(source === "symbols" ? "draw()" : "setIsometric(true)");
+    assert.equal(run(`nodes(${source}).filter(node=>node.attributes["data-symbol"]==="spaceport-crane").length`), 1);
+    assert.equal(run(`nodes(${source}).filter(node=>node.attributes["data-symbol"]==="spaceport-expansion").length`), 1);
+    assert.equal(run(`nodes(${source}).filter(node=>node.attributes["data-symbol"]==="dock-arrow").length`), 0);
+  }
+});
+
+test("spaceport expansions continue the full-width port dock and leave the ship area clear", async () => {
+  const { run } = await app();
+  run(`restore({version:3,rooms:[{id:1,size:"spaceport",x:48,y:32},
+    {id:2,size:"spaceport-expansion",x:40,y:32},
+    {id:3,size:"spaceport-expansion",x:64,y:32}],placements:[],belts:[]});
+    globalThis.nodes=node=>[node,...node.children.flatMap(nodes)];
+    globalThis.referenceDock=document.createElementNS("http://www.w3.org/2000/svg","g");
+    drawDockDetails(referenceDock,"");
+    globalThis.referenceShip=JSON.stringify(nodes(referenceDock).find(node=>node.attributes["data-symbol"]==="ship"))`);
+  for (const source of ["symbols", "isoView"]) {
+    run(source === "symbols" ? "draw()" : "setIsometric(true)");
+    assert.equal(run(`JSON.stringify(nodes(${source}).find(node=>node.attributes["data-symbol"]==="ship"))`),
+      run("referenceShip"));
+  }
+  const topOutline = id => JSON.parse(run(`JSON.stringify(
+    nodes(isoView).find(node=>node.attributes["data-room"]==="${id}").children
+      .filter(node=>node.tagName==="polygon").at(-1).attributes.points
+      .split(" ").map(point=>{
+        const [u,v]=point.split(",").map(Number);
+        return [(u/(16*0.866)+v/8)/2,(v/8-u/(16*0.866))/2].map(n=>Math.round(n*100)/100);
+      }))`));
+  const portOutline = topOutline(1);
+  const dock = portOutline.filter(([, y]) => y <= 36.5);
+  assert.equal(Math.min(...dock.map(([x]) => x)), 48);
+  assert.equal(Math.max(...dock.map(([x]) => x)), 64);
+  const shipArea = portOutline.filter(([, y]) => y >= 39.2);
+  assert.equal(Math.min(...shipArea.map(([x]) => x)), 50.5);
+  assert.equal(Math.max(...shipArea.map(([x]) => x)), 61.5);
+  for (const id of [2, 3]) {
+    const expansion = topOutline(id);
+    assert.equal(Math.min(...expansion.map(([, y]) => y)), 33);
+    assert.equal(Math.max(...expansion.map(([, y]) => y)), 36.5);
+    assert.equal(Math.max(...expansion.map(([x]) => x)) - Math.min(...expansion.map(([x]) => x)), 8);
+  }
+});
+
+test("station view stacks every level read-only and opens a level for editing", async () => {
+  const { run } = await app();
+  run(`restore({version:3,rooms:[{id:1,size:"1x1",x:48,y:32}],
+    placements:[{id:2,slug:"belt-balancer-mk-1",x:56,y:38,rotation:1}],
+    belts:[{id:3,cells:[{x:52,y:38},{x:53,y:38},{x:54,y:38},{x:55,y:38}]}]});
+    placeRoom({size:"elevator",x:64,y:32,rotation:0});addLevel();placeRoom({size:"1x1",x:80,y:32,rotation:0});
+    switchLevel(0);selected={type:"room",id:1};
+    document.getElementById("iso-toggle").listeners.click();
+    globalThis.levelGroups=()=>document.getElementById("iso-view").children.filter(n=>n.tagName==="g"&&n.attributes["data-level"]);
+    globalThis.isoCount=(group,kind)=>{let n=0;const walk=node=>{if(node.attributes?.["data-iso"]===kind)n++;node.children?.forEach(walk)};walk(group);return n}`);
+  assert.equal(run("isoMode"), true);
+  assert.equal(run('document.querySelector(".canvas-wrap").hidden'), true);
+  assert.equal(run('document.getElementById("iso-wrap").hidden'), false);
+  assert.equal(run("selected"), null);
+  assert.deepEqual(JSON.parse(run('JSON.stringify(levelGroups().map(g=>g.attributes["data-level"]))')), ["0", "1"]);
+  assert.equal(run('isoCount(levelGroups()[0],"room")'), 1);
+  assert.equal(run('isoCount(levelGroups()[0],"machine")'), 0);
+  assert.equal(run('isoCount(levelGroups()[0],"belt")'), 0);
+  assert.equal(run('isoCount(levelGroups()[0],"shaft")'), 0);
+  assert.equal(run('isoCount(levelGroups()[1],"elevator")'), 1);
+  assert.equal(run('isoCount(levelGroups()[1],"shaft")'), 1);
+  const viewBox = run('document.getElementById("iso-view").attributes.viewBox');
+  run('document.getElementById("iso-turn").listeners.click()');
+  assert.notEqual(run('document.getElementById("iso-view").attributes.viewBox'), viewBox);
+  run('const s=document.getElementById("iso-spacing");s.value="20";s.listeners.input({target:s})');
+  assert.equal(run("isoSpacing"), 20);
+  run('const f=document.getElementById("iso-fade");f.checked=true;f.listeners.change({target:f})');
+  assert.equal(run('levelGroups()[1].attributes.opacity'), "0.2");
+  const before = run("JSON.stringify(serialize())");
+  run('selected={type:"room",id:1};window.listeners.keydown({key:"Delete",preventDefault(){}});window.listeners.keydown({key:"r",preventDefault(){}})');
+  assert.equal(run("JSON.stringify(serialize())"), before);
+  run("levelGroups()[1].listeners.click()");
+  assert.equal(run("isoMode"), false);
+  assert.equal(run("activeLevelId"), 1);
+  assert.equal(run('document.querySelector(".canvas-wrap").hidden'), false);
+  assert.equal(run('document.getElementById("iso-wrap").hidden'), true);
+  assert.equal(run("JSON.stringify(serialize())"), before.replace('"activeLevel":0', '"activeLevel":1'));
+});
+
+test("station view gives both mining tiers rounded hulls and drone details in every orientation", async () => {
+  const { run } = await app();
+  const hullSpans = [];
+  for (const tier of [1, 2]) {
+    for (let rotation = 0; rotation < 4; rotation++) {
+      run(`restore({version:3,rooms:[{id:1,size:"mining-drones-mk-${tier}",x:48,y:32,rotation:${rotation}}],
+        placements:[],belts:[]});isoTurn=0;setIsometric(true)`);
+      const before = run("JSON.stringify(serialize())");
+      for (let turn = 0; turn < 4; turn++) {
+        run(`globalThis.slab=isoView.children[0].children.find(node=>node.attributes["data-room"]==="1");
+          globalThis.hull=slab.children.filter(node=>node.tagName==="polygon").at(-1);
+          globalThis.details=slab.children.find(node=>node.attributes["data-symbol"]==="mining-drone-bay")`);
+        const points = run("hull.attributes.points").split(" ").map(p => p.split(",").map(Number));
+        assert.ok(points.length > 20);
+        assert.equal(run("details.attributes['data-tier']"), String(tier));
+        assert.equal(run('details.children.filter(node=>node.attributes["data-symbol"]==="mining-drone").length'), 2);
+        assert.match(run("details.attributes.transform"), /^matrix\(/);
+        if (rotation === 0 && turn === 0) {
+          assert.deepEqual(points.slice(0, 2), [[291, 680], [374.1, 728]]);
+          hullSpans.push(Math.max(...points.map(p => p[0])) - Math.min(...points.map(p => p[0])));
+        }
+        run('document.getElementById("iso-turn").listeners.click()');
+      }
+      assert.equal(run("JSON.stringify(serialize())"), before);
+    }
+  }
+  assert.ok(hullSpans[1] > hullSpans[0], "Mk2 has a longer visible hull");
+});
+
+test("station view extrudes the dock and control center outlines with aligned entrances", async () => {
+  const { run } = await app();
+  const before = run("JSON.stringify(serialize())");
+  run("setIsometric(true)");
+  for (const [turn, entrancePoints] of [
+    [0, [[59, 32], [53, 32], [53, 48], [59, 48]]],
+    [1, [[64, 59], [64, 53], [48, 53], [48, 59]]]
+  ]) {
+    const slabs = [1, 2, 3].map(id => run(`isoView.children[0].children.find(node=>node.attributes["data-room"]==="${id}")`));
+    const polygonPoints = node => node.attributes.points.split(" ").map(p => p.split(",").map(Number));
+    const [regular, dock, control] = slabs.map(slab => polygonPoints(slab.children.filter(node => node.tagName === "polygon").at(-1)));
+    assert.equal(regular.length, 4);
+    assert.ok(dock.length > 4);
+    assert.ok(control.length > dock.length);
+    assert.deepEqual([...dock.slice(0, 2), ...control.slice(0, 2)], entrancePoints.map(([x, y]) =>
+      [Number(((x - y) * 16 * 0.866).toFixed(1)), (x + y) * 8]), `entrances at camera turn ${turn}`);
+    const sideHeight = slab => {
+      const [, [, topY], [, bottomY]] = polygonPoints(slab.children[0]);
+      return bottomY - topY;
+    };
+    for (const [slab, symbol] of [[slabs[1], "dock"], [slabs[2], "control-center"]]) {
+      assert.ok(Math.abs(sideHeight(slab) - sideHeight(slabs[0])) < 0.1);
+      assert.match(slab.children.find(node => node.attributes["data-symbol"] === symbol).attributes.transform, /^matrix\(/);
+    }
+    run('document.getElementById("iso-turn").listeners.click()');
+  }
+  assert.equal(run("JSON.stringify(serialize())"), before);
 });

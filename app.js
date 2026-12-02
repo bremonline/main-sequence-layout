@@ -49,7 +49,12 @@ let roomTypes = {};
 let rooms = [];
 let placements = [];
 let belts = [];
-let beltCapacity = null;
+let levels = [{ id: 0, name: "Main", rooms: [], placements: [], belts: [] }];
+let activeLevelId = 0;
+let beltTiers = [];
+let allMachines = [];
+let drawTier = 1;
+let lastBuildCostKey = null;
 let beltFlow = new Map();
 let beltLayers = null;
 let beltDraft = null;
@@ -63,6 +68,155 @@ let drag = null;
 let previewRotation = 0;
 let layoutReplacementVersion = 0;
 
+function projectLevels() {
+  return levels.map(level => level.id === activeLevelId ? { ...level, rooms, placements, belts } : level)
+    .sort((a, b) => a.id - b.id);
+}
+
+function updateLevelSelector() {
+  const select = document.getElementById("level-select");
+  select.replaceChildren(...levels.map(level => {
+    const option = document.createElement("option");
+    option.value = String(level.id);
+    option.textContent = level.name;
+    return option;
+  }));
+  select.value = String(activeLevelId);
+}
+
+function switchLevel(id) {
+  const target = levels.find(level => level.id === id);
+  if (!target) { statusEl.textContent = "Cannot switch: unknown level"; return; }
+  levels = projectLevels();
+  cancelPointerAction();
+  activeLevelId = id;
+  ({ rooms, placements, belts } = levels.find(level => level.id === id));
+  cursorPoint = null;
+  canvas.title = "";
+  setTool({ type: "select" });
+  updateLevelSelector();
+  updatePower();
+  statusEl.textContent = `${target.name} selected`;
+}
+
+function addLevel(direction = 1) {
+  const ids = levels.map(level => level.id);
+  const id = direction === -1 ? Math.min(...ids) - 1 : Math.max(...ids) + 1;
+  if (!Number.isSafeInteger(id)) { statusEl.textContent = "Cannot add level: level number is outside the supported range"; return; }
+  const name = id === 0 ? "Main" : `Level ${id}`;
+  const elevators = rooms.filter(isElevator).map(room => ({ ...room, id: nextId++, ...copyPorts(room) }));
+  levels = [...projectLevels(), { id, name, rooms: elevators, placements: [], belts: [] }]
+    .sort((a, b) => a.id - b.id);
+  switchLevel(id);
+  statusEl.textContent = `${name} added${elevators.length ? " with aligned elevators" : ""}`;
+}
+
+function isElevator(room) { return roomTypes[room.size]?.kind === "elevator"; }
+
+function sameShaft(a, b) { return isElevator(a) && isElevator(b) && a.x === b.x && a.y === b.y; }
+
+function isSpaceportExpansion(room) { return roomTypes[room.size]?.kind === "spaceport-expansion"; }
+
+function spaceportExpansionSites(roomList = rooms) {
+  const [width] = roomTypes["spaceport-expansion"].dimensions;
+  return roomList.filter(room => roomTypes[room.size].kind === "spaceport").flatMap(room => {
+    const [w, h] = dimensions(room);
+    return (room.rotation || 0) % 2
+      ? [-width, h].map(offset => ({ size: "spaceport-expansion", x: room.x, y: room.y + offset, rotation: room.rotation || 0 }))
+      : [-width, w].map(offset => ({ size: "spaceport-expansion", x: room.x + offset, y: room.y, rotation: room.rotation || 0 }));
+  });
+}
+
+// Each level stays connected, either directly or through aligned elevator shafts.
+function connectedLevels(levelList) {
+  if (levelList.some(level => level.rooms.some(room => isSpaceportExpansion(room) &&
+      !level.rooms.some(other => roomsConnect(room, other))))) return false;
+  const nodes = levelList.flatMap(level => level.rooms.map(room => ({ level: level.id, room })));
+  const components = new Map();
+  for (const node of nodes) {
+    if (components.has(node)) continue;
+    const queue = [node];
+    components.set(node, node);
+    for (const current of queue) for (const other of nodes) {
+      if (!components.has(other) && (current.level === other.level
+        ? roomsConnect(current.room, other.room) : sameShaft(current.room, other.room))) {
+        components.set(other, node);
+        queue.push(other);
+      }
+    }
+  }
+  return levelList.every(level => new Set(nodes.filter(node => node.level === level.id)
+    .map(node => components.get(node))).size <= 1);
+}
+
+function roomFits(room, roomList) {
+  if (!roomTypes[room.size] || !Number.isInteger(room.x) || !Number.isInteger(room.y)) return false;
+  const [w, h] = dimensions(room);
+  return room.x >= 0 && room.y >= 0 && room.x + w <= FIELD_WIDTH && room.y + h <= FIELD_HEIGHT &&
+    !roomList.some(other => roomsOverlap(room, other));
+}
+
+function roomPlacementPlan(room, { replaceStations = false } = {}) {
+  const elevator = isElevator(room);
+  const matchingStation = roomList => roomList.find(other =>
+    other.size === "1x1" && other.x === room.x && other.y === room.y);
+  // Only an explicit click on a station on this level allows replacing rooms along the shaft.
+  const replace = replaceStations && elevator && matchingStation(rooms);
+  const replacements = new Map();
+  const candidates = [];
+  for (const level of projectLevels()) {
+    if (!elevator && level.id !== activeLevelId) {
+      candidates.push(level);
+      continue;
+    }
+    const station = replace ? matchingStation(level.rooms) : null;
+    const remaining = station ? level.rooms.filter(other => other !== station) : level.rooms;
+    if (!roomFits(room, remaining)) {
+      return { problem: elevator ? `Elevator would overlap or leave the field on ${level.name}` : "Room would overlap or leave the field" };
+    }
+    if (station) {
+      const contents = roomContents(station, level.placements, level.belts);
+      if (contents.placements.length || contents.belts.length || contents.skipped) {
+        return { problem: `Station 1×1 on ${level.name} is not empty: remove its machines and belts first` };
+      }
+      replacements.set(level.id, station);
+    }
+    candidates.push({ ...level, rooms: [...remaining, room] });
+  }
+  if (!connectedLevels(candidates)) {
+    return { problem: isSpaceportExpansion(room)
+      ? "Spaceport expansion must attach to a lateral side of a Spaceport"
+      : "Room must connect at matching openings, directly or through elevators" };
+  }
+  return { replacements };
+}
+
+function roomAdditionProblem(room, roomList = rooms) {
+  if (roomList === rooms) return roomPlacementPlan(room).problem ?? null;
+  if (!roomFits(room, roomList)) return "Room would overlap or leave the field";
+  return roomList.length === 0 || roomList.some(other => roomsConnect(room, other))
+    ? null : "Room must connect at a matching opening";
+}
+
+function placeRoom(room, replacements) {
+  const placeOnLevel = (id, roomList) => {
+    const station = replacements?.get(id);
+    const placed = { ...room, id: station?.id ?? nextId++, ...copyPorts(room) };
+    if (station) {
+      if (station.name) placed.name = station.name;
+      roomList[roomList.indexOf(station)] = placed;
+    } else roomList.push(placed);
+    return placed;
+  };
+  const placed = placeOnLevel(activeLevelId, rooms);
+  if (isElevator(room)) {
+    for (const level of levels) if (level.id !== activeLevelId) {
+      placeOnLevel(level.id, level.rooms);
+    }
+  }
+  return placed;
+}
+
 function svgNode(tag, attributes, parent = symbols, text = null) {
   const node = document.createElementNS("http://www.w3.org/2000/svg", tag);
   for (const [name, value] of Object.entries(attributes)) node.setAttribute(name, String(value));
@@ -74,6 +228,24 @@ function svgNode(tag, attributes, parent = symbols, text = null) {
 function getMachine(slug) { return machines.find(machine => machine.slug === slug); }
 
 function isContainer(machine) { return machine.slug === "container" || machine.slug === "large-container"; }
+
+function isSplitter(slug) { return getMachine(slug)?.belt_flow?.distribution === "equal_connected_outputs"; }
+
+function tierInfo(tier = 1) { return beltTiers.find(item => item.tier === tier); }
+
+function undergroundInfo(tier = 1) {
+  const machine = getMachine("underground-belt");
+  return tier === 1 ? machine : machine?.tiers?.find(item => item.tier === tier);
+}
+
+function beltMachineFamily(slug) {
+  return /^(splitter|belt-balancer)-mk-\d+$/.exec(slug)?.[1] || null;
+}
+
+function beltCapacityOf(belt) {
+  return belt.kind === "underground" ? undergroundInfo(belt.tier || 1)?.capacity_per_min ?? null
+    : tierInfo(belt.tier || 1)?.capacity_per_min ?? null;
+}
 
 function recipeForPlacement(placement) {
   const name = placement.recipe || getMachine(placement.slug).fixed_recipe;
@@ -111,13 +283,16 @@ function roomTile(room, x, y) {
   if (lx < 0 || ly < 0 || lx >= w || ly >= h) return null;
   if (openingOnEdge(room, x, y)) return "opening";
   if (lx === 0 || ly === 0 || lx === w - 1 || ly === h - 1) return "wall";
+  if (isElevator(room)) return "shaft";
   return "floor";
 }
 
 function tileIsUsable(x, y, roomList = rooms) {
   return roomList.some(room => {
-    if (roomTypes[room.size].buildable === false) return false;
+    const type = roomTypes[room.size];
+    if (type.buildable === false) return false;
     const tile = roomTile(room, x, y);
+    if (type.buildable === "openings_only") return tile === "opening";
     return tile === "floor" || tile === "opening";
   });
 }
@@ -128,6 +303,13 @@ function roomsOverlap(a, b) {
 }
 
 function roomsConnect(a, b) {
+  if (isSpaceportExpansion(a) || isSpaceportExpansion(b)) {
+    const expansion = isSpaceportExpansion(a) ? a : b;
+    const parent = expansion === a ? b : a;
+    const [w, h] = dimensions(expansion);
+    return spaceportExpansionSites([parent]).some(site => site.x === expansion.x && site.y === expansion.y &&
+      dimensions(site)[0] === w && dimensions(site)[1] === h);
+  }
   const [aw, ah] = dimensions(a), [bw, bh] = dimensions(b);
   if (a.x + aw === b.x || b.x + bw === a.x) {
     const left = a.x < b.x ? a : b, right = left === a ? b : a;
@@ -147,26 +329,12 @@ function roomsConnect(a, b) {
 }
 
 function canAddRoom(room, roomList = rooms) {
-  if (!roomTypes[room.size] || !Number.isInteger(room.x) || !Number.isInteger(room.y)) return false;
-  const [w, h] = dimensions(room);
-  if (room.x < 0 || room.y < 0 || room.x + w > FIELD_WIDTH || room.y + h > FIELD_HEIGHT) return false;
-  if (roomList.some(other => roomsOverlap(room, other))) return false;
-  return roomList.length === 0 || roomList.some(other => roomsConnect(room, other));
+  return !roomAdditionProblem(room, roomList);
 }
 
 function allRoomsConnected(roomList) {
-  if (!roomList.length) return true;
-  const visited = new Set([roomList[0]]);
-  const queue = [roomList[0]];
-  for (const room of queue) {
-    for (const other of roomList) {
-      if (!visited.has(other) && roomsConnect(room, other)) {
-        visited.add(other);
-        queue.push(other);
-      }
-    }
-  }
-  return visited.size === roomList.length;
+  return connectedLevels(projectLevels().map(level =>
+    level.id === activeLevelId ? { ...level, rooms: roomList } : level));
 }
 
 function machineFootprint(machine, rotation = 0) {
@@ -244,7 +412,7 @@ function togglePort(owner, key) {
 
 function dockPortTiles(room) {
   const type = roomTypes[room.size];
-  return type.kind === "dock" ? type.ports.map(portX => {
+  return Array.isArray(type.ports) ? type.ports.map(portX => {
     const [px, py] = rotatedPort([portX, 0], { footprint_tiles: type.dimensions }, room.rotation || 0);
     return { key: portX, x: room.x + px, y: room.y + py };
   }) : [];
@@ -309,7 +477,9 @@ function beltProblem(cells, roomList = rooms, placementList = placements, beltLi
   return null;
 }
 
-function undergroundProblem(cells, roomList = rooms, placementList = placements, beltList = belts) {
+function undergroundProblem(cells, roomList = rooms, placementList = placements, beltList = belts, tier = 1) {
+  const info = undergroundInfo(tier);
+  if (!info) return `Unknown underground belt tier: Mk${tier}`;
   if (!Array.isArray(cells) || cells.length !== 2) return "Underground belts need two ends";
   for (const cell of cells) {
     const problem = beltProblem([cell], roomList, placementList, beltList);
@@ -318,13 +488,13 @@ function undergroundProblem(cells, roomList = rooms, placementList = placements,
   const [first, second] = cells;
   const distance = Math.abs(second.x - first.x) + Math.abs(second.y - first.y);
   if (!distance || first.x !== second.x && first.y !== second.y) return "Underground ends must align horizontally or vertically";
-  if (distance > getMachine("underground-belt").max_intervening_tiles + 1) return "Underground ends allow at most 6 intervening tiles";
+  if (distance > info.max_intervening_tiles + 1) return `Underground ends allow at most ${info.max_intervening_tiles} intervening tiles`;
   if (cells.some(cell => cell.direction !== undefined)) return "Underground direction is determined by its two ends";
   return null;
 }
 
 function placedBeltProblem(belt, roomList = rooms, placementList = placements, beltList = belts) {
-  return belt.kind === "underground" ? undergroundProblem(belt.cells, roomList, placementList, beltList)
+  return belt.kind === "underground" ? undergroundProblem(belt.cells, roomList, placementList, beltList, belt.tier || 1)
     : beltProblem(belt.cells, roomList, placementList, beltList);
 }
 
@@ -382,15 +552,18 @@ function finishBelt() {
   let cells = beltDraft.cells;
   const source = belts.find(belt => belt.id === beltDraft.sourceId);
   const end = cells.at(-1);
-  const junction = belts.find(belt => belt !== source &&
-    belt.cells.slice(1, -1).some(cell => cell.x === end.x && cell.y === end.y));
+  const tier = beltDraft.tier || 1;
+  // Routes keep one tier, so ending on another tier's endpoint merges rather than joins.
+  const junction = belts.find(belt => belt !== source && (belt.kind !== "underground" && (belt.tier || 1) !== tier
+    ? belt.cells : belt.cells.slice(1, -1)).some(cell => cell.x === end.x && cell.y === end.y));
   if (junction && cells.length > (beltDraft.anchorLength || 1)) {
     const previous = cells.at(-2);
     const direction = end.x > previous.x ? 0 : end.y > previous.y ? 1 : end.x < previous.x ? 2 : 3;
     cells = cells.slice(0, -1).map((cell, index, list) =>
       index === list.length - 1 ? { ...cell, direction } : cell);
   }
-  const candidates = belts.filter(belt => belt !== source && belt.kind !== "underground").flatMap(belt =>
+  const candidates = belts.filter(belt => belt !== source && belt.kind !== "underground" &&
+    (belt.tier || 1) === tier).flatMap(belt =>
     [0, belt.cells.length - 1].filter((index, i, indices) => indices.indexOf(index) === i)
       .filter(index => Math.abs(belt.cells[index].x - end.x) + Math.abs(belt.cells[index].y - end.y) <= 1)
       .map(index => ({ belt, index })));
@@ -419,7 +592,7 @@ function finishBelt() {
     if (source) cells = cells.map(cell =>
       junction && cell === cells.at(-1) ? cell :
         source.cells.find(original => original.x === cell.x && original.y === cell.y) || cell);
-    const belt = source || { id: nextId++ };
+    const belt = source || { id: nextId++, ...(tier > 1 ? { tier } : {}) };
     belt.cells = cells;
     if (!source) belts.push(belt);
     if (target) belts = belts.filter(item => item !== target.belt);
@@ -445,8 +618,7 @@ function portConnection(cell, neighbor) {
     return machinePort && portEnabled(p, machinePort.key);
   });
   const dock = !placement && rooms.find(room => {
-    const type = roomTypes[room.size];
-    if (type.kind !== "dock") return false;
+    if (!dockPortTiles(room).length) return false;
     let inwardX = 0, inwardY = 1;
     for (let i = 0; i < (room.rotation || 0); i++) [inwardX, inwardY] = [-inwardY, inwardX];
     if (dx !== inwardX || dy !== inwardY) return false;
@@ -505,7 +677,7 @@ function beltHoverText(node) {
     `Belt flow: ${node.unknown ? "unknown" : `${format(node.total)}/min`}${node.inferred ? " (inferred from downstream demand; source rate unknown)" : ""}`,
     ...items.map(item => node.unknown ? `Known contribution - ${item}` : item),
     `Target: ${node.target === null ? "unknown" : `${format(node.target)}/min`}`,
-    `Mk1 capacity: ${beltCapacity}/min (provisional)`,
+    ...(node.belt.kind === "underground" ? [] : [`${tierInfo(node.belt.tier || 1).name} capacity: ${node.capacity}/min`]),
     "Planning estimate; recipe confidence applies"
   ].join("\n");
 }
@@ -683,7 +855,7 @@ function beltNetwork(beltList = belts) {
   }
   for (const node of order.slice().reverse()) {
     if (!node.cell) {
-      if (node.placement.slug === "splitter-mk-1" && node.outputs.size &&
+      if (isSplitter(node.placement.slug) && node.outputs.size &&
           [...node.outputs].every(output => output.demand instanceof Map)) {
         node.demand = new Map();
         for (const output of node.outputs) for (const [item, rate] of output.demand) {
@@ -712,11 +884,14 @@ function beltNetwork(beltList = belts) {
     }
     if (node.belt?.kind === "underground") {
       const total = [...node.rates.values()].reduce((sum, rate) => sum + rate, 0);
-      const capacity = getMachine("underground-belt").capacity_per_min;
+      const capacity = beltCapacityOf(node.belt);
       if (total > capacity) for (const [item, rate] of node.rates) node.rates.set(item, rate * capacity / total);
     }
     if (!node.cell) {
-      const splitter = node.placement.slug === "splitter-mk-1";
+      const splitter = isSplitter(node.placement.slug);
+      const limit = splitter ? getMachine(node.placement.slug).capacity_per_min : null;
+      const total = [...node.rates.values()].reduce((sum, rate) => sum + rate, 0);
+      if (limit && total > limit) for (const [item, rate] of node.rates) node.rates.set(item, rate * limit / total);
       const allocations = new Map([...node.rates.keys()].map(item => [item, new Map()]));
       for (const item of node.rates.keys()) {
         let remaining = node.rates.get(item);
@@ -764,7 +939,7 @@ function beltNetwork(beltList = belts) {
   // minus what other known feeds already deliver at merges.
   for (const node of order.slice().reverse()) {
     if (!node.cell) {
-      if (node.placement.slug === "splitter-mk-1" && node.outputs.size &&
+      if (isSplitter(node.placement.slug) && node.outputs.size &&
           [...node.outputs].every(output => output.need)) {
         node.need = new Map();
         for (const output of node.outputs) for (const [item, rate] of output.need) {
@@ -791,7 +966,7 @@ function beltNetwork(beltList = belts) {
   // Demand beyond tunnel capacity cannot establish a feasible rate for an unknown source.
   for (const node of nodes.values()) {
     if (node.belt.kind !== "underground" || !node.unknown || !node.need ||
-        [...node.need.values()].reduce((sum, rate) => sum + rate, 0) <= getMachine("underground-belt").capacity_per_min) continue;
+        [...node.need.values()].reduce((sum, rate) => sum + rate, 0) <= beltCapacityOf(node.belt)) continue;
     const queue = [node], visited = new Set();
     for (let index = 0; index < queue.length; index++) {
       const next = queue[index];
@@ -810,11 +985,12 @@ function beltNetwork(beltList = belts) {
       node.inferred = true;
     }
     node.total = [...node.rates.values()].reduce((sum, rate) => sum + rate, 0);
-    node.target = node.demand ? Math.min(beltCapacity, node.rates.size
+    node.capacity = beltCapacityOf(node.belt);
+    node.target = node.demand ? Math.min(node.capacity, node.rates.size
       ? [...node.rates.keys()].reduce((sum, item) => sum + (node.demand.get(item) || 0), 0)
-      : [...node.demand.values()].reduce((sum, rate) => sum + rate, 0)) : beltCapacity;
-    node.load = node.unknown || beltCapacity === null ? "unknown" :
-      node.total > beltCapacity || node.demand &&
+      : [...node.demand.values()].reduce((sum, rate) => sum + rate, 0)) : node.capacity;
+    node.load = node.unknown || node.capacity === null ? "unknown" :
+      node.total > node.capacity || node.demand &&
         [...node.rates].some(([item, rate]) => rate > (node.demand.get(item) || 0) + 1e-8) ? "above" :
       Math.abs(node.total - node.target) < 1e-8 ? "equal" : node.total < node.target ? "below" : "above";
   }
@@ -831,7 +1007,7 @@ function drawBelt(belt, ghost = false) {
       "data-symbol": "underground-link", opacity: ghost ? 0.5 : 0.8
     });
     cells.forEach((cell, index) => {
-      drawBelt({ id: belt.id, cells: [{ ...cell, direction: beltDirection(cells, index) }] });
+      drawBelt({ id: belt.id, tier: belt.tier, cells: [{ ...cell, direction: beltDirection(cells, index) }] });
       svgNode("rect", {
         x: cell.x * TILE + 1, y: cell.y * TILE + 1, width: TILE - 2, height: TILE - 2,
         fill: "none", stroke: selected?.type === "belt" && selected.id === belt.id ? "#c5e5ff" : "#7690bd",
@@ -907,10 +1083,16 @@ function drawBelt(belt, ghost = false) {
       continue;
     }
     const [dx, dy] = [[1, 0], [0, 1], [-1, 0], [0, -1]][beltDirection(cells, i)];
+    // Higher belt tiers draw one chevron per tier.
+    const tier = belt.tier || 1;
+    const offsets = tier === 3 ? [-3, 0, 3] : tier === 2 ? [-1.5, 1.5] : [0];
     svgNode("path", {
-      d: `M${x - dx * 2 - dy * 3} ${y - dy * 2 + dx * 3} L${x + dx * 2} ${y + dy * 2} L${x - dx * 2 + dy * 3} ${y - dy * 2 - dx * 3}`,
-      fill: "none", stroke: invalid ? "#fff0f0" : "#302411", "stroke-width": 1.5,
-      opacity: ghost ? 0.7 : 1, "data-symbol": "belt-arrow"
+      d: offsets.map(offset => {
+        const cx = x + dx * offset, cy = y + dy * offset;
+        return `M${cx - dx * 2 - dy * 3} ${cy - dy * 2 + dx * 3} L${cx + dx * 2} ${cy + dy * 2} L${cx - dx * 2 + dy * 3} ${cy - dy * 2 - dx * 3}`;
+      }).join(" "),
+      fill: "none", stroke: invalid ? "#fff0f0" : "#302411", "stroke-width": tier > 1 ? 1.2 : 1.5,
+      opacity: ghost ? 0.7 : 1, "data-symbol": "belt-arrow", "data-tier": tier
     }, beltSymbols);
   }
   ctx.restore();
@@ -927,7 +1109,7 @@ function drawStars() {
   }
 }
 
-function drawRoom(room, ghost = false) {
+function drawRoom(room, ghost = false, invalid = ghost && !canAddRoom(room)) {
   const [w, h] = dimensions(room);
   ctx.save();
   ctx.translate(room.x * TILE, room.y * TILE);
@@ -944,8 +1126,463 @@ function drawRoom(room, ghost = false) {
     opacity: ghost ? 0.65 : 1
   });
   drawRoomBody({ ...room, rotation: 0 }, ghost,
-    ghost && !canAddRoom(room), selected?.type === "room" && selected.id === room.id, group);
+    invalid, selected?.type === "room" && selected.id === room.id, group);
   ctx.restore();
+}
+
+const ROOM_NAME_MAX = 40;
+
+function cleanRoomName(name) {
+  return typeof name === "string" ? name.replace(/\s+/g, " ").trim().slice(0, ROOM_NAME_MAX) : "";
+}
+
+const ROOM_TEMPLATE_FORMAT = "main-sequence-room";
+
+function copyPorts(owner) {
+  return owner.disabledPorts?.length ? { disabledPorts: [...owner.disabledPorts] } : {};
+}
+
+function roomContains(room, x, y) {
+  const [w, h] = dimensions(room);
+  return x >= room.x && y >= room.y && x < room.x + w && y < room.y + h;
+}
+
+// Machines and belts lying entirely within a room's bounds; anything straddling an edge is skipped.
+function roomContents(room, placementList = placements, beltList = belts) {
+  const [w, h] = dimensions(room);
+  const contents = { placements: [], belts: [], crossingPlacements: [], crossingBelts: [] };
+  for (const p of placementList) {
+    const [pw, ph] = machineFootprint(getMachine(p.slug), p.rotation);
+    if (roomContains(room, p.x, p.y) && roomContains(room, p.x + pw - 1, p.y + ph - 1)) contents.placements.push(p);
+    else if (p.x < room.x + w && p.x + pw > room.x && p.y < room.y + h && p.y + ph > room.y) contents.crossingPlacements.push(p);
+  }
+  for (const belt of beltList) {
+    const count = belt.cells.filter(cell => roomContains(room, cell.x, cell.y)).length;
+    if (count === belt.cells.length) contents.belts.push(belt);
+    else if (count) contents.crossingBelts.push(belt);
+  }
+  contents.skipped = contents.crossingPlacements.length + contents.crossingBelts.length;
+  return contents;
+}
+
+function roomRotationTurns(room, rotation) {
+  return ((rotation - (room.rotation || 0)) % 4 + 4) % 4;
+}
+
+function transformRoomPoint(point, fromRoom, toRoom, turns) {
+  let x = point.x - fromRoom.x, y = point.y - fromRoom.y;
+  let [width, height] = dimensions(fromRoom);
+  for (let i = 0; i < turns; i++) {
+    [x, y] = [height - 1 - y, x];
+    [width, height] = [height, width];
+  }
+  return { x: toRoom.x + x, y: toRoom.y + y };
+}
+
+function transformRoomPlacement(placement, fromRoom, toRoom, turns) {
+  let [width, height] = machineFootprint(getMachine(placement.slug), placement.rotation);
+  let x = placement.x - fromRoom.x, y = placement.y - fromRoom.y;
+  let [roomWidth, roomHeight] = dimensions(fromRoom);
+  for (let i = 0; i < turns; i++) {
+    [x, y] = [roomHeight - y - height, x];
+    [roomWidth, roomHeight] = [roomHeight, roomWidth];
+    [width, height] = [height, width];
+  }
+  const staysAligned = ["research", "computational-research"].includes(placement.slug);
+  return {
+    ...placement,
+    x: toRoom.x + x,
+    y: toRoom.y + y,
+    rotation: staysAligned ? (placement.rotation + turns) % 4 : placement.rotation
+  };
+}
+
+function transformRoomBeltCells(cells, fromRoom, toRoom, turns, preserveFacing = true) {
+  const directions = preserveFacing ? cells.map((_, index) => beltDirection(cells, index)) : null;
+  const transformed = cells.map(cell => {
+    const { direction, ...coordinates } = cell;
+    return { ...coordinates, ...transformRoomPoint(cell, fromRoom, toRoom, turns) };
+  });
+  if (!preserveFacing) return transformed;
+  for (let i = 0; i < transformed.length; i++) {
+    if (directions[i] !== beltDirection(transformed, i)) transformed[i].direction = directions[i];
+    else if (cells[i].direction !== undefined) transformed[i].direction = directions[i];
+  }
+  return transformed;
+}
+
+function roomMovePlanOnLevel(room, x, y, rotation, { rooms, placements, belts }) {
+  const movedRoom = { ...room, x, y, rotation };
+  const fail = problem => ({ room: movedRoom, problem });
+  const turns = roomRotationTurns(room, rotation);
+  if (x === room.x && y === room.y && turns === 0) {
+    return { room: movedRoom, rooms, placements, belts, splitCount: 0, problem: null };
+  }
+  const remaining = rooms.filter(item => item.id !== room.id);
+  const movedRooms = rooms.map(item => item.id === room.id ? movedRoom : item);
+  if (!roomFits(movedRoom, remaining)) {
+    return fail("Room would overlap or leave the field");
+  }
+  const contents = roomContents(room, placements, belts);
+  if (contents.crossingPlacements.length) return fail("A machine crosses this room's boundary; move it first");
+  if (contents.crossingBelts.some(belt => belt.kind === "underground")) {
+    return fail("An underground belt crosses this room's boundary; remove it first");
+  }
+  const movedIds = new Set(contents.placements.map(p => p.id));
+  const movedPlacements = placements.map(p => movedIds.has(p.id)
+    ? transformRoomPlacement(p, room, movedRoom, turns) : p);
+  const movedBelts = [];
+  let temporaryId = -1, splitCount = 0;
+  for (const belt of belts) {
+    const inside = belt.cells.map(cell => roomContains(room, cell.x, cell.y));
+    if (!inside.some(Boolean)) {
+      movedBelts.push(belt);
+      continue;
+    }
+    if (inside.every(Boolean)) {
+      movedBelts.push({ ...belt, cells: transformRoomBeltCells(belt.cells, room, movedRoom, turns,
+        belt.kind !== "underground") });
+      continue;
+    }
+    splitCount++;
+    for (let start = 0; start < belt.cells.length;) {
+      let end = start + 1;
+      while (end < belt.cells.length && inside[end] === inside[start]) end++;
+      const cells = belt.cells.slice(start, end).map(cell => ({ ...cell }));
+      for (let i = 0; i < cells.length; i++) {
+        const direction = beltDirection(belt.cells, start + i);
+        if (cells[i].direction === undefined && direction !== beltDirection(cells, i)) cells[i].direction = direction;
+      }
+      if (inside[start]) {
+        const transformed = transformRoomBeltCells(cells, room, movedRoom, turns);
+        cells.splice(0, cells.length, ...transformed);
+      }
+      movedBelts.push({ ...belt, id: start === 0 ? belt.id : temporaryId--, cells });
+      start = end;
+    }
+  }
+  if (movedPlacements.some(p => !canPlace(getMachine(p.slug), p.x, p.y, p.rotation, p.id, movedRooms, movedPlacements, movedBelts))) {
+    return fail("Machines would overlap or leave usable tiles");
+  }
+  const checkedBelts = [];
+  for (const belt of movedBelts) {
+    if (placedBeltProblem(belt, movedRooms, movedPlacements, checkedBelts)) {
+      return fail("Belts would overlap or leave usable tiles");
+    }
+    checkedBelts.push(belt);
+  }
+  return { room: movedRoom, rooms: movedRooms, placements: movedPlacements, belts: movedBelts, splitCount, problem: null };
+}
+
+function roomMovePlan(room, x, y, rotation = room.rotation || 0) {
+  const levelPlans = [];
+  const candidates = projectLevels().map(level => {
+    const source = level.id === activeLevelId ? room : isElevator(room) && level.rooms.find(other => sameShaft(room, other));
+    if (!source) return level;
+    const plan = roomMovePlanOnLevel(source, x, y, rotation, level);
+    levelPlans.push({ ...plan, levelId: level.id, levelName: level.name });
+    return plan.problem ? level : { ...level, rooms: plan.rooms };
+  });
+  const activePlan = levelPlans.find(plan => plan.levelId === activeLevelId);
+  const blocked = levelPlans.find(plan => plan.problem);
+  if (blocked) return { ...activePlan, problem: `${blocked.levelName}: ${blocked.problem}` };
+  if (!connectedLevels(candidates)) return { ...activePlan, problem: "Room would disconnect the station" };
+  return { ...activePlan, levelPlans };
+}
+
+function applyRoomMovePlan(plan) {
+  for (const change of plan.levelPlans) {
+    const movedBelts = change.belts.map(belt => belt.id < 0 ? { ...belt, id: nextId++ } : belt);
+    if (change.levelId === activeLevelId) {
+      rooms = change.rooms;
+      placements = change.placements;
+      belts = movedBelts;
+    } else {
+      Object.assign(levels.find(level => level.id === change.levelId),
+        { rooms: change.rooms, placements: change.placements, belts: movedBelts });
+    }
+  }
+}
+
+function roomTemplate(room, name) {
+  const { placements: roomPlacements, belts: roomBelts, skipped } = roomContents(room);
+  return {
+    template: {
+      format: ROOM_TEMPLATE_FORMAT, version: 1, name,
+      room: { size: room.size, rotation: room.rotation || 0, ...(room.name ? { name: room.name } : {}), ...copyPorts(room) },
+      placements: roomPlacements.map(p => ({ slug: p.slug, x: p.x - room.x, y: p.y - room.y, rotation: p.rotation,
+        ...(p.recipe ? { recipe: p.recipe } : {}), ...copyPorts(p) })),
+      belts: roomBelts.map(belt => ({ ...(belt.kind ? { kind: belt.kind } : {}), ...(belt.tier > 1 ? { tier: belt.tier } : {}),
+        cells: belt.cells.map(cell => ({ x: cell.x - room.x, y: cell.y - room.y,
+          ...(cell.direction === undefined ? {} : { direction: cell.direction }) })) }))
+    },
+    skipped
+  };
+}
+
+function templateAt(template, x, y) {
+  return {
+    room: { ...template.room, x, y },
+    placements: template.placements.map(p => ({ ...p, x: p.x + x, y: p.y + y })),
+    belts: template.belts.map(belt => ({ ...belt, cells: belt.cells.map(cell => ({ ...cell, x: cell.x + x, y: cell.y + y })) }))
+  };
+}
+
+function templateProblem(candidate, roomList = rooms, placementList = placements, beltList = belts) {
+  if (!canAddRoom(candidate.room, roomList)) return "Rooms cannot overlap and must connect at matching openings";
+  const allRooms = [...roomList, candidate.room], allPlacements = [...placementList], allBelts = [...beltList];
+  for (const p of candidate.placements) {
+    if (!canPlace(getMachine(p.slug), p.x, p.y, p.rotation, null, allRooms, allPlacements, beltList)) return "Saved machines do not fit here";
+    allPlacements.push(p);
+  }
+  for (const belt of candidate.belts) {
+    if (placedBeltProblem(belt, allRooms, allPlacements, allBelts)) return "Saved belts do not fit here";
+    allBelts.push(belt);
+  }
+  return null;
+}
+
+function validTemplateCell(cell) {
+  return cell && Number.isInteger(cell.x) && Number.isInteger(cell.y) &&
+    (cell.direction === undefined || Number.isInteger(cell.direction) && cell.direction >= 0 && cell.direction <= 3);
+}
+
+// Validates an imported template and returns a clean copy; throws on invalid data.
+function parseRoomTemplate(data) {
+  if (!data || data.format !== ROOM_TEMPLATE_FORMAT || data.version !== 1) throw new Error("Not a saved room file");
+  const name = cleanRoomName(data.name);
+  const room = data.room;
+  if (!name || !room || !roomTypes[room.size] || !Number.isInteger(room.rotation) || room.rotation < 0 || room.rotation > 3 ||
+      room.name !== undefined && typeof room.name !== "string" || !validDisabledPorts(room) ||
+      !Array.isArray(data.placements) || !Array.isArray(data.belts)) throw new Error("Invalid saved room");
+  for (const p of data.placements) {
+    const machine = p && getMachine(p.slug);
+    if (!machine || machine.paired_endpoints || !Number.isInteger(p.x) || !Number.isInteger(p.y) ||
+        !Number.isInteger(p.rotation) || p.rotation < 0 || p.rotation > 3 || !validDisabledPorts(p)) throw new Error("Invalid machine in saved room");
+    if (p.recipe !== undefined && (!canAssignRecipe(p.slug) ||
+        !recipes.some(recipe => recipe.machine === p.slug && recipe.name === p.recipe))) {
+      throw new Error(`Unknown or incompatible recipe for ${machine.name}`);
+    }
+  }
+  for (const belt of data.belts) {
+    if (!belt || !Array.isArray(belt.cells) || !belt.cells.length || !belt.cells.every(validTemplateCell) ||
+        belt.kind !== undefined && belt.kind !== "underground" ||
+        belt.tier !== undefined && (!tierInfo(belt.tier) || belt.kind === "underground" && !undergroundInfo(belt.tier))) {
+      throw new Error("Invalid belt in saved room");
+    }
+  }
+  const template = {
+    format: ROOM_TEMPLATE_FORMAT, version: 1, name,
+    room: { size: room.size, rotation: room.rotation, ...(cleanRoomName(room.name) ? { name: cleanRoomName(room.name) } : {}), ...copyPorts(room) },
+    placements: data.placements.map(p => ({ slug: p.slug, x: p.x, y: p.y, rotation: p.rotation,
+      ...(p.recipe ? { recipe: p.recipe } : {}), ...copyPorts(p) })),
+    belts: data.belts.map(belt => ({ ...(belt.kind ? { kind: belt.kind } : {}), ...(belt.tier > 1 ? { tier: belt.tier } : {}),
+      cells: belt.cells.map(cell => ({ x: cell.x, y: cell.y, ...(cell.direction === undefined ? {} : { direction: cell.direction }) })) }))
+  };
+  if (templateProblem(templateAt(template, 0, 0), [], [], [])) throw new Error("Saved room contents do not fit inside it");
+  return template;
+}
+
+// Drawn on the canvas after room floors and before machines, so machine bodies cover it.
+function drawRoomName(room) {
+  if (!room.name) return;
+  const [w, h] = dimensions(room);
+  const maxWidth = w * TILE * 0.85;
+  let size = Math.min(h * TILE * 0.3, 72);
+  ctx.save();
+  ctx.font = `bold ${size}px system-ui`;
+  const measured = ctx.measureText(room.name).width;
+  if (measured > maxWidth) size = Math.max(8, size * maxWidth / measured);
+  ctx.font = `bold ${size}px system-ui`;
+  ctx.fillStyle = "#d3d8df";
+  ctx.textAlign = "center";
+  ctx.textBaseline = "middle";
+  ctx.fillText(room.name, (room.x + w / 2) * TILE, (room.y + h / 2) * TILE, maxWidth);
+  ctx.restore();
+}
+
+function miningDroneShape(type) {
+  const width = type.body_width_tiles, length = type.body_length_tiles;
+  const left = (type.dimensions[0] - width) / 2;
+  return { left, right: left + width, bottom: 1 + length, length };
+}
+
+function drawMiningDroneBay(room, type, group) {
+  const { left, right, bottom } = miningDroneShape(type);
+  const accent = type.tier === 2 ? "#96c9ff" : "#62dbe8";
+  ctx.save();
+  ctx.translate(room.x * TILE, room.y * TILE);
+  ctx.scale(TILE, TILE);
+  ctx.beginPath();
+  ctx.moveTo(left + 2, 1);
+  ctx.lineTo(right - 2, 1);
+  ctx.quadraticCurveTo(right, 1, right, 3);
+  ctx.lineTo(right, bottom - 3);
+  ctx.quadraticCurveTo(right, bottom, right - 3, bottom);
+  ctx.lineTo(left + 3, bottom);
+  ctx.quadraticCurveTo(left, bottom, left, bottom - 3);
+  ctx.lineTo(left, 3);
+  ctx.quadraticCurveTo(left, 1, left + 2, 1);
+  ctx.closePath();
+  ctx.fillStyle = "#174958";
+  ctx.fill();
+  ctx.strokeStyle = accent;
+  ctx.lineWidth = 0.18;
+  ctx.stroke();
+  ctx.restore();
+
+  drawMiningDroneDetails(type, group, `translate(${room.x * TILE} ${room.y * TILE}) scale(${TILE})`);
+}
+
+function drawMiningDroneDetails(type, group, transform) {
+  const { left, right, bottom, length } = miningDroneShape(type);
+  const accent = type.tier === 2 ? "#96c9ff" : "#62dbe8";
+  const bay = svgNode("g", {
+    transform,
+    "data-symbol": "mining-drone-bay", "data-tier": type.tier
+  }, group);
+  svgNode("path", {
+    d: `M5.5 1 V3 H10.5 V1 M${left + 0.5} ${bottom - 2.5} Q8 ${bottom + 0.5} ${right - 0.5} ${bottom - 2.5}`,
+    fill: "none", stroke: accent, "stroke-width": 0.12
+  }, bay);
+  for (const x of [left + 0.7, right - 3.4]) {
+    svgNode("rect", {
+      x, y: 4, width: 2.7, height: length - 5, rx: 0.8,
+      fill: "#10323f", stroke: "#4094a7", "stroke-width": 0.13
+    }, bay);
+    const drone = svgNode("g", { transform: `translate(${x + 1.35} ${1 + length / 2})`, "data-symbol": "mining-drone" }, bay);
+    svgNode("path", {
+      d: "M-0.8 -0.65 H0.8 L1 0.3 L0.5 0.8 H-0.5 L-1 0.3 Z M-0.5 -0.9 V-0.5 M0.5 -0.9 V-0.5",
+      fill: "#315965", stroke: accent, "stroke-width": 0.1
+    }, drone);
+  }
+  svgNode("path", {
+    d: `M6 4 H10 V${bottom - 2.5} L8 ${bottom - 1.5} L6 ${bottom - 2.5} Z`,
+    fill: "#256374", stroke: "#4ca6b7", "stroke-width": 0.12
+  }, bay);
+  for (const x of [7, 9]) {
+    svgNode("circle", { cx: x, cy: 5.3, r: 0.42, fill: "#153945", stroke: accent, "stroke-width": 0.1 }, bay);
+  }
+  svgNode("text", {
+    x: 8, y: bottom - 3.5, fill: accent, "font-size": 0.8,
+    "font-family": "system-ui", "font-weight": "bold", "text-anchor": "middle"
+  }, bay, `MK${type.tier}`);
+}
+
+const CONTROL_CENTER_SHAPE = { x: 8, y: 9, radius: 6.5, halfEntrance: 3 };
+const CONTROL_CENTER_ARC = -Math.acos(CONTROL_CENTER_SHAPE.halfEntrance / CONTROL_CENTER_SHAPE.radius);
+const DOCK_OUTLINE = [
+  [5, 0], [11, 0], [11, 1], [11.4, 1], [11.8, 1.5], [11.8, 4], [11.4, 4.5],
+  [9.6, 4.5], [9.6, 7.2], [12.5, 7.2], [13.5, 8.2], [13.5, 13.8], [12.5, 14.8],
+  [3.5, 14.8], [2.5, 13.8], [2.5, 8.2], [3.5, 7.2], [6.4, 7.2], [6.4, 4.5],
+  [4.6, 4.5], [4.2, 4], [4.2, 1.5], [4.6, 1], [5, 1]
+];
+const SPACEPORT_OUTLINE = [
+  ...DOCK_OUTLINE.slice(0, 3), [15.6, 1], [16, 1.5], [16, 4], [15.6, 4.5],
+  ...DOCK_OUTLINE.slice(7, 19), [0.4, 4.5], [0, 4], [0, 1.5], [0.4, 1], [5, 1]
+];
+const SPACEPORT_EXPANSION_OUTLINE = [
+  [0, 1.5], [0.4, 1], [7.6, 1], [8, 1.5], [8, 4], [7.6, 4.5],
+  [0.4, 4.5], [0, 4]
+];
+
+function controlCenterPath(room) {
+  const { x, y, radius, halfEntrance } = CONTROL_CENTER_SHAPE;
+  const cx = (room.x + x) * TILE, cy = (room.y + y) * TILE;
+  const angle = CONTROL_CENTER_ARC;
+  ctx.beginPath();
+  ctx.moveTo(cx - halfEntrance * TILE, room.y * TILE);
+  ctx.lineTo(cx + halfEntrance * TILE, room.y * TILE);
+  ctx.lineTo(cx + halfEntrance * TILE, cy + Math.sin(angle) * radius * TILE);
+  ctx.arc(cx, cy, radius * TILE, angle, Math.PI - angle);
+  ctx.closePath();
+}
+
+function roomOutlinePath(room, outline) {
+  ctx.save();
+  ctx.translate(room.x * TILE, room.y * TILE);
+  ctx.scale(TILE, TILE);
+  ctx.beginPath();
+  ctx.moveTo(...outline[0]);
+  for (const point of outline.slice(1)) ctx.lineTo(...point);
+  ctx.closePath();
+  ctx.restore();
+}
+
+function dockPath(room) { roomOutlinePath(room, DOCK_OUTLINE); }
+
+function drawDockDetails(group, transform, portWidth = 6.8) {
+  const dock = svgNode("g", { transform, "data-symbol": "dock" }, group);
+  const left = (16 - portWidth) / 2, right = 16 - left;
+  svgNode("path", {
+    d: `M${left} 1.5 H${right} V3.9 L${right - 0.4} 4.2 H${left + 0.4} L${left} 3.9 Z`,
+    fill: "#3e5967", stroke: "#9bb6c3", "stroke-width": 0.12, "data-symbol": "port-deck"
+  }, dock);
+  svgNode("path", {
+    d: "M6.9 4.2 H9.1 V7.7 H6.9 Z M7.45 4.5 V7.4 M8.55 4.5 V7.4",
+    fill: "#304954", stroke: "#88aebd", "stroke-width": 0.12
+  }, dock);
+  svgNode("path", {
+    d: "M3.3 8.2 L4 7.6 H12 L12.7 8.2 V13.8 L12 14.4 H4 L3.3 13.8 Z",
+    fill: "#314d5b", stroke: "#7aa3b3", "stroke-width": 0.12
+  }, dock);
+  const ship = svgNode("svg", {
+    x: 2.7, y: 7.6, width: 10.6, height: 6.8, viewBox: "0 0 10.6 6.8",
+    overflow: "hidden", "data-symbol": "ship"
+  }, dock);
+  svgNode("path", {
+    d: "M1.1 1.1 Q2.8 0.5 5.2 0.8 L7.2 1.6 V2.4 H9.5 L10.4 2.8 V3.9 L9.5 4.4 H7.2 V5.2 L5.2 6 Q2.8 6.3 1.1 5.7 L2.2 4.4 H1.4 Q0.2 4.3 0.2 3.4 Q0.2 2.5 1.4 2.4 H2.2 Z",
+    fill: "#547985", stroke: "#a3c4cf", "stroke-width": 0.13
+  }, ship);
+  svgNode("path", {
+    d: "M1.3 1.3 Q2.9 0.9 5 1.1 L6.4 1.7 L5.2 2.3 H2.4 Z M1.3 5.5 L2.4 4.5 H5.2 L6.4 5.1 L5 5.7 Q2.9 5.9 1.3 5.5 Z",
+    fill: "#385d6b", stroke: "#83afbd", "stroke-width": 0.1
+  }, ship);
+  svgNode("path", {
+    d: "M2.5 2 H5.6 V4.8 H2.5 Z M5.7 1.7 H8.3 L8.8 2.2 V4.6 L8.3 5.1 H5.7 Z",
+    fill: "#668c98", stroke: "#b1d0d8", "stroke-width": 0.12
+  }, ship);
+  svgNode("path", {
+    d: "M2.5 4.55 H8.7 M5.7 1.9 V4.9 M8.8 2.6 H9.9 V4 H8.8",
+    fill: "none", stroke: "#284450", "stroke-width": 0.16
+  }, ship);
+  svgNode("circle", {
+    cx: 1.3, cy: 3.4, r: 0.45, fill: "#294b58", stroke: "#a0c8d3", "stroke-width": 0.1
+  }, ship);
+}
+
+function drawControlCenterDetails(group, transform) {
+  const center = svgNode("g", { transform, "data-symbol": "control-center" }, group);
+  svgNode("path", { d: "M5.5 0.4 H10.5 V3.5 H5.5 Z", fill: "#62727c",
+    stroke: "#a6bdc9", "stroke-width": 0.12, "data-symbol": "control-entrance" }, center);
+  svgNode("circle", { cx: 8, cy: 9, r: 5.3, fill: "#384d59",
+    stroke: "#a6bdc9", "stroke-width": 0.12 }, center);
+  svgNode("circle", { cx: 8, cy: 9, r: 4.1, fill: "#637b85",
+    stroke: "#1d303c", "stroke-width": 0.25 }, center);
+  svgNode("circle", { cx: 8, cy: 9, r: 3.2, fill: "#435d6b",
+    stroke: "#93bdca", "stroke-width": 0.13 }, center);
+  svgNode("path", { d: "M8 6.9 V8.1 M6.8 9.6 L8 8.3 L9.2 9.6 M6.8 10.1 H9.2",
+    fill: "none", stroke: "#bdd5dc", "stroke-width": 0.18, "stroke-linecap": "round" }, center);
+}
+
+function drawSpaceportDetails(type, group, transform) {
+  const expansion = type.kind === "spaceport-expansion";
+  if (!expansion) drawDockDetails(group, transform, 14.8);
+  const port = svgNode("g", { transform, "data-symbol": type.kind }, group);
+  if (expansion) {
+    svgNode("rect", { x: 0.6, y: 1.5, width: 6.8, height: 2.7, rx: 0.3,
+      fill: "#3e5967", stroke: "#9bb6c3", "stroke-width": 0.12, "data-symbol": "port-deck" }, port);
+    svgNode("path", { d: "M0 2 H8 M0 3.7 H8",
+      fill: "none", stroke: "#88aebd", "stroke-width": 0.12 }, port);
+  } else {
+    const crane = svgNode("g", { "data-symbol": "spaceport-crane" }, port);
+    svgNode("rect", { x: 11.6, y: 2, width: 2, height: 1.8, rx: 0.3,
+      fill: "#374955", stroke: "#d4bd7a", "stroke-width": 0.15 }, crane);
+    svgNode("path", { d: "M12.6 3.2 V1.8 H4 V2.6 H11.8 V3.2 Z",
+      fill: "#bc9b50", stroke: "#f0d48b", "stroke-width": 0.15 }, crane);
+    svgNode("path", { d: "M4.6 2.6 V4.6 L5.3 5 L6 4.6 M6 1.8 L7 2.6 L8 1.8 L9 2.6 L10 1.8",
+      fill: "none", stroke: "#ead49d", "stroke-width": 0.18 }, crane);
+  }
 }
 
 function drawRoomBody(room, ghost, invalid, isSelected, group) {
@@ -953,63 +1590,76 @@ function drawRoomBody(room, ghost, invalid, isSelected, group) {
   const type = roomTypes[room.size];
   ctx.save();
   if (ghost) ctx.globalAlpha = 0.65;
-  const special = type.kind === "dock" || type.kind === "control-center";
-  const dockWidth = type.body_width_tiles;
-  const dockLeft = (w - dockWidth) / 2;
+  const special = type.buildable === false;
   if (!special) for (let y = room.y; y < room.y + h; y++) for (let x = room.x; x < room.x + w; x++) {
     const tile = roomTile(room, x, y);
-    ctx.fillStyle = tile === "opening" || tile === "floor" ? "#ffffff" : "#0a0d12";
+    ctx.fillStyle = tile === "opening" || tile === "floor" ? "#ffffff" : tile === "shaft" ? "#263a4d" : "#0a0d12";
     ctx.fillRect(x * TILE, y * TILE, TILE, TILE);
     ctx.strokeStyle = tile === "wall" ? "#242d39" : "#f1f3f5";
     ctx.strokeRect(x * TILE + 0.5, y * TILE + 0.5, TILE - 1, TILE - 1);
   }
-  if (special) {
+  if (special && !isSpaceportExpansion(room)) {
     ctx.fillStyle = "#808080";
     ctx.fillRect((room.x + 5) * TILE, room.y * TILE, 6 * TILE, TILE);
   }
-  if (type.kind === "dock") {
-    ctx.fillStyle = "#808080";
-    ctx.fillRect((room.x + dockLeft) * TILE, (room.y + 1) * TILE, dockWidth * TILE, 14 * TILE);
-    ctx.strokeStyle = "#8da5c3";
-    ctx.strokeRect((room.x + dockLeft) * TILE + 1, (room.y + 1) * TILE + 1, dockWidth * TILE - 2, 14 * TILE - 2);
-    for (const portX of type.ports) {
-      const x = (room.x + portX) * TILE, y = room.y * TILE;
-      const enabled = portEnabled(room, portX);
-      svgNode("rect", { x: x + 1, y: y + 1, width: 14, height: 14, fill: "#ffffff" }, group);
-      svgNode("path", { d: `M${x + 8} ${y + 12} V${y + 4} M${x + 4} ${y + 8} L${x + 8} ${y + 4} L${x + 12} ${y + 8}`,
-        fill: "none", stroke: enabled ? "#1f8f5a" : "#c8323f", "stroke-width": 2, "data-symbol": "dock-arrow",
-        "data-port-key": portX, "data-port-enabled": enabled }, group);
-    }
-    const ship = svgNode("g", { transform: `translate(${(room.x + 8) * TILE} ${(room.y + 15.5) * TILE})`, "data-symbol": "ship" }, group);
-    svgNode("path", { d: "M0 -10 L5 -3 L5 3 L9 8 L3 6 L0 9 L-3 6 L-9 8 L-5 3 L-5 -3 Z",
-      fill: "#e5edf5", stroke: "#30445d", "stroke-width": 1 }, ship);
-    svgNode("path", { d: "M-2 8 L0 13 L2 8", fill: "#d5a649" }, ship);
-  } else if (type.kind === "control-center") {
-    ctx.fillStyle = "#808080";
-    ctx.beginPath();
-    ctx.moveTo((room.x + 1) * TILE, (room.y + 1) * TILE);
-    ctx.lineTo((room.x + 15) * TILE, (room.y + 1) * TILE);
-    ctx.lineTo((room.x + 15) * TILE, (room.y + 8) * TILE);
-    ctx.arc((room.x + 8) * TILE, (room.y + 8) * TILE, 7 * TILE, 0, Math.PI);
-    ctx.closePath();
+  if (type.kind === "elevator") {
+    const elevator = svgNode("g", {
+      transform: `translate(${room.x * TILE} ${room.y * TILE}) scale(${TILE})`,
+      "data-symbol": "elevator"
+    }, group);
+    svgNode("rect", { x: 1, y: 1, width: 14, height: 14, fill: "#263a4d" }, elevator);
+    svgNode("rect", { x: 2, y: 2, width: 12, height: 12, rx: 1,
+      fill: "#344e63", stroke: "#839fb8", "stroke-width": 0.15 }, elevator);
+    svgNode("path", { d: "M3 3 L5 5 M13 3 L11 5 M3 13 L5 11 M13 13 L11 11 M8 3 V13",
+      fill: "none", stroke: "#66869e", "stroke-width": 0.15 }, elevator);
+    svgNode("path", { d: "M5.5 10 V6 M4.3 7.2 L5.5 6 L6.7 7.2 M10.5 6 V10 M9.3 8.8 L10.5 10 L11.7 8.8",
+      fill: "none", stroke: "#d0e7f7", "stroke-width": 0.35,
+      "stroke-linecap": "round", "stroke-linejoin": "round" }, elevator);
+    svgNode("text", { x: 8, y: 12.5, fill: "#d0e7f7", "font-size": 0.8,
+      "text-anchor": "middle" }, elevator, "ELEVATOR");
+  } else if (type.kind === "dock") {
+    dockPath(room);
+    ctx.fillStyle = "#526c78";
     ctx.fill();
     ctx.strokeStyle = "#8da5c3";
     ctx.stroke();
-    svgNode("circle", { cx: (room.x + 8) * TILE, cy: (room.y + 8) * TILE,
-      r: 6 * TILE, fill: "none", stroke: "#000000", "stroke-width": 2 }, group);
+    drawDockDetails(group, `translate(${room.x * TILE} ${room.y * TILE}) scale(${TILE})`);
+  } else if (type.kind === "mining-drones") {
+    drawMiningDroneBay(room, type, group);
+  } else if (type.kind === "spaceport" || type.kind === "spaceport-expansion") {
+    roomOutlinePath(room, type.kind === "spaceport" ? SPACEPORT_OUTLINE : SPACEPORT_EXPANSION_OUTLINE);
+    ctx.fillStyle = "#526c78";
+    ctx.fill();
+    ctx.strokeStyle = "#8da5c3";
+    ctx.stroke();
+    drawSpaceportDetails(type, group, `translate(${room.x * TILE} ${room.y * TILE}) scale(${TILE})`);
+  } else if (type.kind === "control-center") {
+    ctx.fillStyle = "#808080";
+    controlCenterPath(room);
+    ctx.fill();
+    ctx.strokeStyle = "#8da5c3";
+    ctx.stroke();
+    drawControlCenterDetails(group, `translate(${room.x * TILE} ${room.y * TILE}) scale(${TILE})`);
+  }
+  for (const portX of type.ports || []) {
+    const x = (room.x + portX) * TILE, y = room.y * TILE;
+    const enabled = portEnabled(room, portX);
+    svgNode("rect", { x: x + 1, y: y + 1, width: 14, height: 14, fill: "#ffffff" }, group);
+    svgNode("path", { d: `M${x + 8} ${y + 12} V${y + 4} M${x + 4} ${y + 8} L${x + 8} ${y + 4} L${x + 12} ${y + 8}`,
+      fill: "none", stroke: enabled ? "#1f8f5a" : "#c8323f", "stroke-width": 2, "data-symbol": "dock-arrow",
+      "data-port-key": portX, "data-port-enabled": enabled }, group);
   }
   if (ghost || isSelected) {
     ctx.strokeStyle = invalid ? "#ff7575" : "#8bc5ff";
     ctx.lineWidth = 3;
     if (type.kind === "dock") {
-      ctx.strokeRect((room.x + dockLeft) * TILE + 1.5, (room.y + 1) * TILE + 1.5, dockWidth * TILE - 3, 14 * TILE - 3);
+      dockPath(room);
+      ctx.stroke();
+    } else if (type.kind === "spaceport" || type.kind === "spaceport-expansion") {
+      roomOutlinePath(room, type.kind === "spaceport" ? SPACEPORT_OUTLINE : SPACEPORT_EXPANSION_OUTLINE);
+      ctx.stroke();
     } else if (type.kind === "control-center") {
-      ctx.beginPath();
-      ctx.moveTo((room.x + 1) * TILE, (room.y + 1) * TILE);
-      ctx.lineTo((room.x + 15) * TILE, (room.y + 1) * TILE);
-      ctx.lineTo((room.x + 15) * TILE, (room.y + 8) * TILE);
-      ctx.arc((room.x + 8) * TILE, (room.y + 8) * TILE, 7 * TILE, 0, Math.PI);
-      ctx.closePath();
+      controlCenterPath(room);
       ctx.stroke();
     } else {
       ctx.strokeRect(room.x * TILE + 1.5, room.y * TILE + 1.5, w * TILE - 3, h * TILE - 3);
@@ -1069,14 +1719,18 @@ function recipeLabelLines(recipe, maxWidth, maxLines) {
 function drawMachine(placement, ghost = false, valid = true) {
   const machine = getMachine(placement.slug);
   const [w, h] = machineFootprint(machine, placement.rotation);
-  const x = placement.x * TILE + 2, y = placement.y * TILE + 2;
-  const width = w * TILE - 4, height = h * TILE - 4;
-  const cut = isContainer(machine) ? 0 : Math.min(TILE * 0.7, width / 4, height / 4);
+  // Splitters are full-tile squares so the body between ports stays easy to click.
+  const square = isSplitter(machine.slug), inset = square ? 1 : 2;
+  const x = placement.x * TILE + inset, y = placement.y * TILE + inset;
+  const width = w * TILE - inset * 2, height = h * TILE - inset * 2;
+  const cut = isContainer(machine) || square ? 0 : Math.min(TILE * 0.7, width / 4, height / 4);
   ctx.save();
   if (ghost) ctx.globalAlpha = 0.8;
   machinePath(x, y, width, height, cut);
   const active = selected?.type === "machine" && selected.id === placement.id;
-  const colors = { assembler: "#334e68", refinery: "#315b5b", reactor: "#4b4667", container: "#465568" };
+  const colors = { assembler: "#334e68", refinery: "#315b5b", reactor: "#4b4667", container: "#465568",
+    "enrichment-chamber": "#4f5a34", "splitter-mk-2": "#2c6670", "belt-balancer-mk-2": "#2c6670",
+    "splitter-mk-3": "#5e3f72", "belt-balancer-mk-3": "#5e3f72" };
   ctx.fillStyle = !valid ? "#a74747" : active ? "#285e96" : colors[isContainer(machine) ? "container" : machine.slug] || "#334e68";
   ctx.fill();
   ctx.strokeStyle = !valid ? "#ffaaaa" : ghost || active ? "#67b8ff" : "#203246";
@@ -1087,7 +1741,7 @@ function drawMachine(placement, ghost = false, valid = true) {
   ctx.textAlign = "center";
   ctx.textBaseline = "middle";
   const recipe = recipeForPlacement(placement);
-  const labelWidth = Math.max(machine.compact_label ? 8 : 0, width - 12);
+  const labelWidth = Math.max(machine.compact_label ? 12 : 0, width - 12);
   const name = ctx.measureText(machine.name).width <= labelWidth * zoom ? machine.name
     : machine.compact_label || (machine.slug === "container" ? "C" : machine.slug === "refinery" ? "Ref." : machine.name);
   const centerX = (placement.x + w / 2) * TILE, centerY = (placement.y + h / 2) * TILE;
@@ -1136,7 +1790,13 @@ function draw() {
   symbols.replaceChildren();
   drawStars();
   for (const room of rooms) drawRoom(room);
-  if (preview?.type === "room") drawRoom(preview.room, true);
+  if (preview?.type === "room") drawRoom(preview.room, true, Boolean(preview.plan.problem));
+  const draggedRoom = drag?.type === "room" && drag.moved && drag.plan
+    ? rooms.find(room => room.id === drag.id) : null;
+  const roomPreview = draggedRoom && (drag.x !== draggedRoom.x || drag.y !== draggedRoom.y) ? drag.plan : null;
+  if (roomPreview) drawRoom(roomPreview.room, true, Boolean(roomPreview.problem));
+  for (const room of rooms) drawRoomName(room);
+  if (roomPreview) drawRoomName(roomPreview.room);
   const visibleBelts = belts.filter(belt => belt.id !== beltDraft?.sourceId);
   const draft = beltDraft || (preview?.type === "belt" ? preview : null);
   if (draft) {
@@ -1150,18 +1810,31 @@ function draw() {
   if (beltDraft) drawBelt(beltDraft, true);
   else if (preview?.type === "belt") drawBelt(preview, true);
   for (const placement of placements) {
-    if (!drag || drag.id !== placement.id) drawMachine(placement);
+    if (drag?.type !== "machine" || drag.id !== placement.id) drawMachine(placement);
   }
-  if (drag) {
+  if (roomPreview) {
+    const turns = roomRotationTurns(draggedRoom, roomPreview.room.rotation);
+    const ghostBelts = svgNode("g", { opacity: 0.65, "data-symbol": "room-move-belts" });
+    for (const belt of belts) for (const cell of belt.cells) if (roomContains(draggedRoom, cell.x, cell.y)) {
+      const moved = transformRoomPoint(cell, draggedRoom, roomPreview.room, turns);
+      svgNode("rect", { x: moved.x * TILE + 3, y: moved.y * TILE + 3,
+        width: TILE - 6, height: TILE - 6, fill: roomPreview.problem ? "#e36b74" : "#67b8ff" }, ghostBelts);
+    }
+    for (const p of roomContents(draggedRoom).placements) {
+      drawMachine(transformRoomPlacement(p, draggedRoom, roomPreview.room, turns),
+        true, !roomPreview.problem);
+    }
+  }
+  if (drag?.type === "machine") {
     const placement = placements.find(p => p.id === drag.id);
     if (placement) {
       const ghost = { ...placement, x: drag.x, y: drag.y };
       drawMachine(ghost, true, canPlace(getMachine(ghost.slug), ghost.x, ghost.y, ghost.rotation, ghost.id));
     }
-  } else if (preview?.type === "machine") {
+  } else if (!drag && preview?.type === "machine") {
     const p = preview.placement;
     drawMachine(p, true, canPlace(getMachine(p.slug), p.x, p.y, p.rotation));
-  } else if (preview?.type === "underground") {
+  } else if (!drag && preview?.type === "underground") {
     for (const cell of preview.cells) svgNode("rect", {
       x: cell.x * TILE + 1, y: cell.y * TILE + 1, width: TILE - 2, height: TILE - 2,
       fill: "none", stroke: preview.problem ? "#e36b74" : "#67b8ff",
@@ -1172,6 +1845,215 @@ function draw() {
     x: undergroundStart.x * TILE + 1, y: undergroundStart.y * TILE + 1, width: TILE - 2, height: TILE - 2,
     fill: "#7690bd55", stroke: "#67b8ff", "data-symbol": "underground-start"
   });
+  updateBuildCost();
+  if (isoMode) drawIsometric();
+}
+
+const isoView = document.getElementById("iso-view");
+const ISO_LEVEL_RISE = 10;
+const ISO_SLAB = 4;
+const ISO_MACHINE_HEIGHT = 2.5;
+const ISO_LEVEL_COLORS = ["#4d6f99", "#4f8a78", "#8a6f4f", "#7a5a8f", "#8f5a64", "#5f8a4a"];
+let isoMode = false;
+let isoTurn = 0;
+let isoSpacing = 0;
+let isoFade = false;
+
+function turnPoint(x, y, width, height, turn) {
+  if (turn === 1) return [height - y, x];
+  if (turn === 2) return [width - x, height - y];
+  if (turn === 3) return [y, width - x];
+  return [x, y];
+}
+
+function isoRect(x, y, w, h) {
+  const corners = [[x, y], [x + w, y], [x, y + h], [x + w, y + h]]
+    .map(([px, py]) => turnPoint(px, py, FIELD_WIDTH, FIELD_HEIGHT, isoTurn));
+  const xs = corners.map(c => c[0]), ys = corners.map(c => c[1]);
+  return { x0: Math.min(...xs), x1: Math.max(...xs), y0: Math.min(...ys), y1: Math.max(...ys) };
+}
+
+function isoPoint(x, y, z) {
+  return [(x - y) * TILE * 0.866, (x + y) * TILE * 0.5 - z * TILE];
+}
+
+function isoPoly(points, attributes, parent, bounds) {
+  const projected = points.map(([x, y, z]) => isoPoint(x, y, z));
+  for (const [px, py] of projected) {
+    bounds.minX = Math.min(bounds.minX, px); bounds.maxX = Math.max(bounds.maxX, px);
+    bounds.minY = Math.min(bounds.minY, py); bounds.maxY = Math.max(bounds.maxY, py);
+  }
+  return svgNode("polygon", { points: projected.map(p => p.map(v => v.toFixed(1)).join(",")).join(" "), ...attributes }, parent);
+}
+
+function shade(hex, factor) {
+  const value = parseInt(hex.slice(1), 16);
+  const channel = shift => Math.max(0, Math.min(255, Math.round(((value >> shift) & 255) * factor)));
+  return `#${[16, 8, 0].map(channel).map(c => c.toString(16).padStart(2, "0")).join("")}`;
+}
+
+// The viewer looks toward -x/-y, so only the top, +x and +y faces are visible.
+function isoBox({ x0, x1, y0, y1 }, z0, z1, color, parent, bounds, extra = {}) {
+  const box = svgNode("g", extra, parent);
+  const stroke = { stroke: shade(color, 0.55), "stroke-width": 0.6, "stroke-linejoin": "round" };
+  isoPoly([[x1, y0, z1], [x1, y1, z1], [x1, y1, z0], [x1, y0, z0]], { fill: shade(color, 0.7), ...stroke }, box, bounds);
+  isoPoly([[x0, y1, z1], [x1, y1, z1], [x1, y1, z0], [x0, y1, z0]], { fill: shade(color, 0.85), ...stroke }, box, bounds);
+  isoPoly([[x0, y0, z1], [x1, y0, z1], [x1, y1, z1], [x0, y1, z1]], { fill: color, ...stroke }, box, bounds);
+  return box;
+}
+
+function controlCenterOutline() {
+  const { x, y, radius, halfEntrance } = CONTROL_CENTER_SHAPE;
+  const start = CONTROL_CENTER_ARC, end = Math.PI - start;
+  return [[x - halfEntrance, 0], [x + halfEntrance, 0], ...Array.from({ length: 41 }, (_, i) => {
+    const angle = start + (end - start) * i / 40;
+    return [x + radius * Math.cos(angle), y + radius * Math.sin(angle)];
+  })];
+}
+
+function miningDroneOutline(type) {
+  const { left, right, bottom } = miningDroneShape(type);
+  const points = [[5, 0], [11, 0], [11, 1], [right - 2, 1]];
+  const curve = (cx, cy, x, y) => {
+    const [sx, sy] = points.at(-1);
+    for (let i = 1; i <= 8; i++) {
+      const t = i / 8, u = 1 - t;
+      points.push([u * u * sx + 2 * u * t * cx + t * t * x,
+        u * u * sy + 2 * u * t * cy + t * t * y]);
+    }
+  };
+  curve(right, 1, right, 3);
+  points.push([right, bottom - 3]);
+  curve(right, bottom, right - 3, bottom);
+  points.push([left + 3, bottom]);
+  curve(left, bottom, left, bottom - 3);
+  points.push([left, 3]);
+  curve(left, 1, left + 2, 1);
+  points.push([5, 1]);
+  return points;
+}
+
+function drawIsoRoom(room, rect, z, color, parent, bounds) {
+  const type = roomTypes[room.size], kind = type.kind;
+  const elevator = isElevator(room);
+  const attributes = { "data-iso": elevator ? "elevator" : "room", "data-room": room.id };
+  if (!["dock", "control-center", "mining-drones", "spaceport", "spaceport-expansion"].includes(kind)) {
+    isoBox(rect, z - ISO_SLAB, z, elevator ? "#6fb07a" : color, parent, bounds, attributes);
+    return;
+  }
+  const [width, height] = roomTypes[room.size].dimensions;
+  const inView = ([x, y]) => {
+    const [rx, ry] = turnPoint(x, y, width, height, room.rotation || 0);
+    return turnPoint(room.x + rx, room.y + ry, FIELD_WIDTH, FIELD_HEIGHT, isoTurn);
+  };
+  const outlines = {
+    dock: () => DOCK_OUTLINE,
+    "control-center": controlCenterOutline,
+    "mining-drones": () => miningDroneOutline(type),
+    spaceport: () => SPACEPORT_OUTLINE,
+    "spaceport-expansion": () => SPACEPORT_EXPANSION_OUTLINE
+  };
+  const outline = outlines[kind]().map(inView);
+  const slab = svgNode("g", attributes, parent);
+  // The outline is clockwise in tile coordinates; (dy, -dx) points outward.
+  const sides = outline.map((a, i) => {
+    const b = outline[(i + 1) % outline.length];
+    return { a, b, nx: b[1] - a[1], ny: a[0] - b[0], depth: a[0] + a[1] + b[0] + b[1] };
+  }).filter(({ nx, ny }) => nx + ny > 1e-8).sort((a, b) => a.depth - b.depth);
+  for (const { a, b, nx, ny } of sides) {
+    const xWeight = Math.max(0, nx), yWeight = Math.max(0, ny);
+    const fill = shade(color, (0.7 * xWeight + 0.85 * yWeight) / (xWeight + yWeight));
+    isoPoly([[...a, z], [...b, z], [...b, z - ISO_SLAB], [...a, z - ISO_SLAB]],
+      { fill, stroke: fill, "stroke-width": 0.6 }, slab, bounds);
+  }
+  isoPoly(outline.map(point => [...point, z]), { fill: color, stroke: shade(color, 0.55),
+    "stroke-width": 0.6, "stroke-linejoin": "round" }, slab, bounds);
+
+  const project = point => isoPoint(...inView(point), z);
+  const [ox, oy] = project([0, 0]), [xx, xy] = project([1, 0]), [yx, yy] = project([0, 1]);
+  const transform = `matrix(${xx - ox} ${xy - oy} ${yx - ox} ${yy - oy} ${ox} ${oy})`;
+  if (kind === "dock") drawDockDetails(slab, transform);
+  else if (kind === "mining-drones") drawMiningDroneDetails(type, slab, transform);
+  else if (kind === "spaceport" || kind === "spaceport-expansion") drawSpaceportDetails(type, slab, transform);
+  else drawControlCenterDetails(slab, transform);
+}
+
+function isoDepth(rect) { return rect.x0 + rect.x1 + rect.y0 + rect.y1; }
+
+function drawIsometric() {
+  isoView.replaceChildren();
+  const bounds = { minX: Infinity, maxX: -Infinity, minY: Infinity, maxY: -Infinity };
+  const levelList = projectLevels();
+  const rise = ISO_LEVEL_RISE + isoSpacing;
+  const labels = [];
+  levelList.forEach((level, index) => {
+    const base = index * rise;
+    const faded = isoFade && level.id !== activeLevelId;
+    const group = svgNode("g", { "data-level": level.id, opacity: faded ? 0.2 : 1 }, isoView);
+    group.addEventListener("click", () => openLevelFromIsometric(level.id));
+    svgNode("title", {}, group, `${level.name} — click to edit`);
+    const color = ISO_LEVEL_COLORS[index % ISO_LEVEL_COLORS.length];
+    const roomRects = level.rooms.map(room => ({ room, rect: isoRect(room.x, room.y, ...dimensions(room)) }))
+      .sort((a, b) => isoDepth(a.rect) - isoDepth(b.rect));
+    // Shaft segments rise from the floor below to this floor, so they are drawn before this level's slabs.
+    if (index > 0) for (const { room, rect } of roomRects) {
+      if (!isElevator(room) || !levelList[index - 1].rooms.some(other => sameShaft(room, other))) continue;
+      isoBox({ x0: rect.x0 + 3, x1: rect.x1 - 3, y0: rect.y0 + 3, y1: rect.y1 - 3 }, base - rise, base - ISO_SLAB,
+        "#6fb07a", group, bounds, { "data-iso": "shaft", opacity: 0.45 });
+    }
+    for (const { room, rect } of roomRects) drawIsoRoom(room, rect, base, color, group, bounds);
+    for (const { room, rect } of roomRects) if (room.name) {
+      const [lx, ly] = isoPoint((rect.x0 + rect.x1) / 2, (rect.y0 + rect.y1) / 2, base + ISO_MACHINE_HEIGHT + 1);
+      svgNode("text", { x: lx, y: ly, "text-anchor": "middle", "font-size": 18, fill: "#e8edf4",
+        stroke: "#080d19", "stroke-width": 3, "paint-order": "stroke", "data-iso": "room-name" }, group, room.name);
+    }
+    if (roomRects.length) {
+      const leftmost = roomRects.map(({ rect }) => isoPoint(rect.x0, rect.y1, base))
+        .reduce((a, b) => (b[0] < a[0] ? b : a));
+      labels.push({ id: level.id, faded, x: leftmost[0] - 12, y: leftmost[1], text: level.name, active: level.id === activeLevelId });
+    }
+  });
+  // Labels go on top so a higher floor never hides the name of the floor below it.
+  for (const label of labels) {
+    const text = svgNode("text", { x: label.x, y: label.y, "text-anchor": "end", "font-size": 20, "data-level": label.id,
+      "font-weight": label.active ? 700 : 400, fill: label.active ? "#67aef5" : "#aab4c4", "data-iso": "level-label",
+      opacity: label.faded ? 0.4 : 1, stroke: "#080d19", "stroke-width": 4, "paint-order": "stroke" }, isoView, label.text);
+    text.addEventListener("click", () => openLevelFromIsometric(label.id));
+    bounds.minX = Math.min(bounds.minX, label.x - label.text.length * 12);
+  }
+  if (!Number.isFinite(bounds.minX)) {
+    isoView.setAttribute("viewBox", "0 0 400 200");
+    svgNode("text", { x: 200, y: 100, "text-anchor": "middle", fill: "#aab4c4", "font-size": 16 }, isoView,
+      "Place rooms to see the station");
+    return;
+  }
+  const pad = 40;
+  isoView.setAttribute("viewBox", [bounds.minX - pad, bounds.minY - pad,
+    bounds.maxX - bounds.minX + pad * 2, bounds.maxY - bounds.minY + pad * 2].map(v => v.toFixed(1)).join(" "));
+}
+
+function setIsometric(on) {
+  if (on) {
+    cancelPointerAction();
+    setTool({ type: "select" });
+    selected = null;
+    updateDetails();
+  }
+  isoMode = on;
+  document.getElementById("iso-wrap").hidden = !on;
+  canvasWrap.hidden = on;
+  document.getElementById("iso-controls").hidden = !on;
+  document.getElementById("iso-toggle").setAttribute("aria-pressed", String(on));
+  if (on) {
+    drawIsometric();
+    statusEl.textContent = "Station view (read-only): click a level to edit it";
+  } else draw();
+}
+
+function openLevelFromIsometric(id) {
+  setIsometric(false);
+  if (id !== activeLevelId) switchLevel(id);
+  statusEl.textContent = `Editing ${levels.find(level => level.id === id)?.name ?? "level"}`;
 }
 
 function canvasPoint(event) {
@@ -1202,23 +2084,46 @@ function placementAt(x, y) {
 function roomAt(x, y) { return rooms.find(room => roomTile(room, x, y) !== null); }
 function beltAt(x, y) { return belts.find(belt => belt.cells.some(cell => cell.x === x && cell.y === y)); }
 
+function updateRoomDrag(point) {
+  const room = rooms.find(item => item.id === drag.id);
+  const step = isSpaceportExpansion(room) ? roomTypes[room.size].dimensions[0] : ROOM_STEP;
+  const x = room.x + Math.round((point.x - drag.offsetX - room.x) / step) * step;
+  const y = room.y + Math.round((point.y - drag.offsetY - room.y) / step) * step;
+  if (!drag.plan || x !== drag.x || y !== drag.y || drag.rotation !== drag.plan.room.rotation) {
+    drag.x = x;
+    drag.y = y;
+    drag.plan = roomMovePlan(room, x, y, drag.rotation);
+  }
+  return drag.plan;
+}
+
 function updatePreview(point) {
   if (tool.type === "underground") {
     const cells = undergroundStart ? [undergroundStart, point] : [point];
-    const problem = undergroundStart ? undergroundProblem(cells) : beltProblem(cells);
+    const problem = undergroundStart ? undergroundProblem(cells, rooms, placements, belts, drawTier) : beltProblem(cells);
     preview = { type: "underground", cells, problem };
     statusEl.textContent = problem || (undergroundStart ? "Click to place underground outlet" : "Click to place underground inlet");
   } else if (tool.type === "room") {
-    const room = { size: tool.size, x: Math.floor(point.x / ROOM_STEP) * ROOM_STEP, y: Math.floor(point.y / ROOM_STEP) * ROOM_STEP, rotation: previewRotation };
-    preview = { type: "room", room };
-    statusEl.textContent = canAddRoom(room) ? "Click to place room" : "Rooms cannot overlap and must connect at matching openings";
+    let room = { size: tool.size, x: Math.floor(point.x / ROOM_STEP) * ROOM_STEP, y: Math.floor(point.y / ROOM_STEP) * ROOM_STEP, rotation: previewRotation };
+    if (isSpaceportExpansion(room)) {
+      const nearby = spaceportExpansionSites().map(site => {
+        const [w, h] = dimensions(site);
+        return { site, distance: Math.hypot(point.x - site.x - w / 2, point.y - site.y - h / 2) };
+      }).sort((a, b) => a.distance - b.distance)[0];
+      if (nearby && nearby.distance <= ROOM_STEP) room = nearby.site;
+    }
+    const plan = roomPlacementPlan(room, { replaceStations: true });
+    preview = { type: "room", room, plan };
+    statusEl.textContent = plan.problem || (plan.replacements.size
+      ? "Click to replace the empty Station 1×1 with an aligned elevator"
+      : isElevator(room) ? "Click to place an aligned elevator on every level" : "Click to place room");
   } else if (tool.type === "machine") {
     const placement = { slug: tool.slug, x: point.x, y: point.y, rotation: previewRotation };
     preview = { type: "machine", placement };
     statusEl.textContent = canPlace(getMachine(placement.slug), placement.x, placement.y, placement.rotation)
       ? "Click to place machine" : "Machine needs usable, unoccupied room tiles";
   } else if (tool.type === "belt") {
-    preview = { type: "belt", cells: [point] };
+    preview = { type: "belt", cells: [point], tier: drawTier };
     const belt = beltAt(point.x, point.y);
     const endpoint = belt && [belt.cells[0], belt.cells.at(-1)].some(cell => cell.x === point.x && cell.y === point.y);
     statusEl.textContent = endpoint ? "Start here to extend this belt" :
@@ -1234,12 +2139,12 @@ canvas.addEventListener("pointermove", event => {
   const recipe = hovered && recipeForPlacement(hovered);
   const hoveredMachine = hovered && getMachine(hovered.slug);
   const portSummary = hoveredMachine?.port_layout?.ports
-    ? `\n${hoveredMachine.port_layout.ports.filter(port => port.role === "input").length} input, ${hoveredMachine.port_layout.ports.filter(port => port.role === "output").length} outputs`
+    ? `\n${hoveredMachine.port_layout.ports.filter(port => port.role === "input").length} input, ${hoveredMachine.port_layout.ports.filter(port => port.role === "output").length} outputs${hoveredMachine.capacity_per_min ? `\nCapacity: ${hoveredMachine.capacity_per_min}/min` : ""}`
     : "";
   canvas.title = hovered ? `${hoveredMachine.name}${portSummary}${recipe
     ? `\n${recipe.name}\n${(recipe.outputs.length ? recipe.outputs : recipe.inputs).map(item => `${recipe.outputs.length ? "" : "Consumes "}${item.name || item.item}: ${item.per_min || "rate unknown"}`).join("\n")}\n${recipe.confidence || "confidence unknown"}`
     : "\nNo recipe assigned"}` : hoveredBelt ? (hoveredBelt.belt.kind === "underground"
-      ? `Underground Belt (${hoveredBelt.index ? "outlet" : "inlet"})\n${beltHoverText(hoveredBelt)}\nTunnel capacity: 60/min (confirmed by user)`
+      ? `Underground Belt Mk${hoveredBelt.belt.tier || 1} (${hoveredBelt.index ? "outlet" : "inlet"})\n${beltHoverText(hoveredBelt)}\nTunnel capacity: ${beltCapacityOf(hoveredBelt.belt)}/min (${undergroundInfo(hoveredBelt.belt.tier || 1).confidence})`
       : beltHoverText(hoveredBelt)) : "";
   if (beltDraft && (beltDraft.clickMode || event.pointerId === beltDraft.pointerId)) {
     if (!beltDraft.clickMode &&
@@ -1248,11 +2153,18 @@ canvas.addEventListener("pointermove", event => {
   } else if (drag && event.pointerId === drag.pointerId) {
     if (Math.hypot(event.clientX - drag.startX, event.clientY - drag.startY) >= 4) drag.moved = true;
     if (!drag.moved) return;
-    drag.x = point.x - drag.offsetX;
-    drag.y = point.y - drag.offsetY;
-    const p = placements.find(item => item.id === drag.id);
-    statusEl.textContent = canPlace(getMachine(p.slug), drag.x, drag.y, p.rotation, p.id)
-      ? "Release to move machine" : "Cannot move here — footprint overlaps or leaves usable tiles";
+    if (drag.type === "room") {
+      const plan = updateRoomDrag(point);
+      statusEl.textContent = plan.problem ? `Cannot move room: ${plan.problem}`
+        : `Release to ${plan.room.rotation === (rooms.find(item => item.id === drag.id).rotation || 0) ? "move" : "rotate"} room` +
+          `${plan.splitCount ? `; ${plan.splitCount} crossing belt${plan.splitCount === 1 ? "" : "s"} will split` : ""}`;
+    } else {
+      drag.x = point.x - drag.offsetX;
+      drag.y = point.y - drag.offsetY;
+      const p = placements.find(item => item.id === drag.id);
+      statusEl.textContent = canPlace(getMachine(p.slug), drag.x, drag.y, p.rotation, p.id)
+        ? "Release to move machine" : "Cannot move here — footprint overlaps or leaves usable tiles";
+    }
   } else if (!drag) updatePreview(point);
   draw();
 });
@@ -1268,18 +2180,20 @@ canvas.addEventListener("pointerdown", event => {
   const point = canvasPoint(event);
   cursorPoint = point;
   if (tool.type === "underground") {
-    const problem = undergroundStart ? undergroundProblem([undergroundStart, point]) : beltProblem([point]);
+    const info = undergroundInfo(drawTier);
+    const problem = undergroundStart ? undergroundProblem([undergroundStart, point], rooms, placements, belts, drawTier) : beltProblem([point]);
     if (problem) { statusEl.textContent = problem; return; }
     if (!undergroundStart) {
       undergroundStart = point;
       selected = null;
-      statusEl.textContent = "Inlet set; click an aligned outlet up to 6 intervening tiles away";
+      statusEl.textContent = `Inlet set; click an aligned outlet up to ${info.max_intervening_tiles} intervening tiles away`;
     } else {
-      const belt = { id: nextId++, kind: "underground", cells: [undergroundStart, point] };
+      const belt = { id: nextId++, kind: "underground", ...(drawTier > 1 ? { tier: drawTier } : {}),
+        cells: [undergroundStart, point] };
       belts.push(belt);
       undergroundStart = null;
       selected = { type: "belt", id: belt.id };
-      statusEl.textContent = "Underground belt placed (60/min capacity)";
+      statusEl.textContent = `Underground Belt Mk${drawTier} placed (${info.capacity_per_min}/min; ${info.confidence})`;
     }
     preview = null;
     updateDetails();
@@ -1306,7 +2220,7 @@ canvas.addEventListener("pointerdown", event => {
     if (source?.kind === "underground") { statusEl.textContent = "Start a surface belt beside the underground end"; return; }
     let attachment = point;
     if (!source && !hasAdjacentPort(point)) {
-      const nearby = belts.filter(belt => belt.kind !== "underground").flatMap(belt =>
+      const nearby = belts.filter(belt => belt.kind !== "underground" && (belt.tier || 1) === drawTier).flatMap(belt =>
         [0, belt.cells.length - 1].filter((index, i, indices) => indices.indexOf(index) === i)
           .filter(index => endpointExtendsTo(belt.cells, index, point))
           .map(index => ({ belt, cell: belt.cells[index] })));
@@ -1329,7 +2243,7 @@ canvas.addEventListener("pointerdown", event => {
       : [];
     if (!atEnd || attachment.x !== point.x || attachment.y !== point.y) cells.push(start);
     beltDraft = { pointerId: event.pointerId,
-      cells, sourceId: atEnd ? source.id : null, prepend, anchorLength: cells.length, moved: false,
+      cells, sourceId: atEnd ? source.id : null, tier: atEnd ? source.tier || 1 : drawTier, prepend, anchorLength: cells.length, moved: false,
       startX: event.clientX, startY: event.clientY };
     canvas.setPointerCapture(event.pointerId);
     updateDetails();
@@ -1341,7 +2255,7 @@ canvas.addEventListener("pointerdown", event => {
     const wasSelected = selected?.type === "machine" && selected.id === existing.id;
     setTool({ type: "select" });
     selected = { type: "machine", id: existing.id };
-    drag = { id: existing.id, pointerId: event.pointerId, offsetX: point.x - existing.x, offsetY: point.y - existing.y, x: existing.x, y: existing.y,
+    drag = { type: "machine", id: existing.id, pointerId: event.pointerId, offsetX: point.x - existing.x, offsetY: point.y - existing.y, x: existing.x, y: existing.y,
       wasSelected, moved: false, startX: event.clientX, startY: event.clientY };
     canvas.setPointerCapture(event.pointerId);
     updateDetails();
@@ -1351,17 +2265,30 @@ canvas.addEventListener("pointerdown", event => {
   if (tool.type === "select") {
     const belt = beltAt(point.x, point.y);
     const room = roomAt(point.x, point.y);
-    const target = belt ? { type: "belt", id: belt.id } : room ? { type: "room", id: room.id } : null;
-    selected = target && selected?.type === target.type && selected.id === target.id ? null : target;
+    if (belt) {
+      selected = selected?.type === "belt" && selected.id === belt.id ? null : { type: "belt", id: belt.id };
+    } else if (room) {
+      const wasSelected = selected?.type === "room" && selected.id === room.id;
+      selected = { type: "room", id: room.id };
+      drag = { type: "room", id: room.id, pointerId: event.pointerId,
+        offsetX: point.x - room.x, offsetY: point.y - room.y, x: room.x, y: room.y,
+        rotation: room.rotation || 0, wasSelected, moved: false,
+        startX: event.clientX, startY: event.clientY };
+      canvas.setPointerCapture(event.pointerId);
+    } else selected = null;
     updateDetails();
     draw();
   } else {
     updatePreview(point);
     if (preview.type === "room") {
-      if (canAddRoom(preview.room)) {
-        rooms.push({ ...preview.room, id: nextId++ });
-        statusEl.textContent = "Room placed";
-      } else statusEl.textContent = "Cannot place room here";
+      const { problem, replacements } = preview.plan;
+      if (problem) statusEl.textContent = `Cannot place room: ${problem}`;
+      else {
+        placeRoom(preview.room, replacements);
+        statusEl.textContent = replacements.size
+          ? "Empty Station 1×1 replaced with an elevator aligned on every level"
+          : isElevator(preview.room) ? "Elevator placed on every level" : "Room placed";
+      }
     } else {
       const p = preview.placement;
       if (canPlace(getMachine(p.slug), p.x, p.y, p.rotation)) {
@@ -1376,6 +2303,24 @@ canvas.addEventListener("pointerdown", event => {
     preview = null;
     draw();
   }
+});
+
+canvas.addEventListener("dblclick", event => {
+  if (beltDraft || undergroundStart) return;
+  const point = canvasPoint(event);
+  const placement = tool.type !== "room" && placementAt(point.x, point.y);
+  if (!placement) {
+    const room = (tool.type === "select" || tool.type === "room") && !beltAt(point.x, point.y) && roomAt(point.x, point.y);
+    if (room) openRoomNameDialog(room);
+    return;
+  }
+  // The two preceding clicks toggled any port under the pointer twice, leaving it unchanged.
+  drag = null;
+  setTool({ type: "select" });
+  selected = { type: "machine", id: placement.id };
+  statusEl.textContent = `${getMachine(placement.slug).name} selected`;
+  updateDetails();
+  draw();
 });
 
 canvas.addEventListener("pointerup", event => {
@@ -1393,6 +2338,27 @@ canvas.addEventListener("pointerup", event => {
   }
   if (!drag || drag.pointerId !== event.pointerId) return;
   const point = canvasPoint(event);
+  if (drag.type === "room") {
+    const room = rooms.find(item => item.id === drag.id);
+    if (!drag.moved) {
+      if (drag.wasSelected) selected = null;
+      statusEl.textContent = selected ? "Room selected; drag to move" : "Selection cleared";
+    } else {
+      const plan = updateRoomDrag(point);
+      if (plan.problem) statusEl.textContent = `Move cancelled — ${plan.problem}`;
+      else if (plan.room.x === room.x && plan.room.y === room.y &&
+          plan.room.rotation === (room.rotation || 0)) statusEl.textContent = "Room selected; drag to move";
+      else {
+        applyRoomMovePlan(plan);
+        statusEl.textContent = `${plan.room.rotation !== (room.rotation || 0) ? "Room rotated" : "Room moved"}` +
+          `${plan.splitCount ? `; ${plan.splitCount} crossing belt${plan.splitCount === 1 ? "" : "s"} split at the boundary` : ""}`;
+      }
+    }
+    drag = null;
+    updateDetails();
+    draw();
+    return;
+  }
   const p = placements.find(item => item.id === drag.id);
   const x = point.x - drag.offsetX, y = point.y - drag.offsetY;
   if (!drag.moved) {
@@ -1431,7 +2397,11 @@ for (const name of ["pointercancel", "lostpointercapture"]) {
 function updateDetails() {
   const details = document.getElementById("selection-details");
   const recipesEl = document.getElementById("recipe-list");
+  const roomFilesDisabled = !selectedRoom();
+  document.getElementById("room-import").disabled = roomFilesDisabled;
+  document.getElementById("room-export").disabled = roomFilesDisabled;
   document.getElementById("recipe-control").hidden = true;
+  document.getElementById("belt-tier-control").hidden = true;
   if (!selected) {
     details.textContent = "Nothing selected";
     recipesEl.textContent = "Select a machine to view recipes.";
@@ -1440,16 +2410,18 @@ function updateDetails() {
   if (selected.type === "belt") {
     const belt = belts.find(item => item.id === selected.id);
     details.textContent = belt.kind === "underground"
-      ? `Underground Belt: inlet ${belt.cells[0].x}, ${belt.cells[0].y}; outlet ${belt.cells[1].x}, ${belt.cells[1].y}; capacity 60/min`
-      : `Belt: ${belt.cells.length} tiles; hover a tile and press R to turn or X to remove it (provisional rules)`;
-    recipesEl.textContent = "Select an Assembler or Refinery to assign a recipe.";
+      ? `Underground Belt Mk${belt.tier || 1}: inlet ${belt.cells[0].x}, ${belt.cells[0].y}; outlet ${belt.cells[1].x}, ${belt.cells[1].y}; capacity ${beltCapacityOf(belt)}/min (${undergroundInfo(belt.tier || 1).confidence})`
+      : `${tierInfo(belt.tier || 1).name} (${beltCapacityOf(belt)}/min): ${belt.cells.length} tiles; hover a tile and press R to turn or X to remove it (provisional rules)`;
+    document.getElementById("selected-belt-tier").value = String(belt.tier || 1);
+    document.getElementById("belt-tier-control").hidden = false;
+    recipesEl.textContent = "Select a production machine to assign a recipe.";
     return;
   }
   if (selected.type === "room") {
     const room = rooms.find(item => item.id === selected.id);
     const roomType = roomTypes[room.size];
     const roomName = roomType.name || `Station ${room.size}`;
-    details.textContent = `${roomName} at ${room.x}, ${room.y}; rotation ${(room.rotation || 0) * 90}°${roomType.confidence === "inferred" || room.size === "2x1" ? " (geometry inferred)" : ""}`;
+    details.textContent = `${room.name ? `“${room.name}” — ` : ""}${roomName} at ${room.x}, ${room.y}; rotation ${(room.rotation || 0) * 90}°${roomType.confidence === "inferred" || room.size === "2x1" ? " (geometry inferred)" : ""}`;
     recipesEl.textContent = "Select a machine to view recipes.";
     return;
   }
@@ -1458,7 +2430,7 @@ function updateDetails() {
   const portSummary = m.port_layout?.ports
     ? `; ports ${m.port_layout.ports.filter(port => port.role === "input").length} in / ${m.port_layout.ports.filter(port => port.role === "output").length} out`
     : "";
-  details.textContent = `${m.name} — position ${p.x}, ${p.y}; rotation ${p.rotation * 90}°; footprint ${machineFootprint(m, p.rotation).join("×")}${portSummary}`;
+  details.textContent = `${m.name} — position ${p.x}, ${p.y}; rotation ${p.rotation * 90}°; footprint ${machineFootprint(m, p.rotation).join("×")}${portSummary}${m.capacity_per_min ? `; capacity ${m.capacity_per_min}/min` : ""}`;
   if (canAssignRecipe(m.slug)) {
     const control = document.getElementById("recipe-control");
     const select = document.getElementById("recipe-select");
@@ -1479,12 +2451,12 @@ function updateDetails() {
   showRecipes(m.slug, p.recipe);
 }
 
-function canAssignRecipe(slug) { return slug === "assembler" || slug === "refinery"; }
+function canAssignRecipe(slug) { return ["assembler", "refinery", "enrichment-chamber"].includes(slug); }
 
 function assignRecipe(name) {
   const placement = selected?.type === "machine" && placements.find(p => p.id === selected.id);
   if (!placement || !canAssignRecipe(placement.slug)) {
-    statusEl.textContent = "Select an Assembler or Refinery to assign a recipe";
+    statusEl.textContent = "Select an Assembler, Refinery or Enrichment Chamber to assign a recipe";
     return;
   }
   if (name !== "" && !recipes.some(recipe => recipe.machine === placement.slug && recipe.name === name)) {
@@ -1536,18 +2508,90 @@ function updatePower() {
     `Known consumption: ${consumption} MW${unknown ? ` · ${unknown} machine${unknown === 1 ? "" : "s"} with unknown power` : ""}`;
 }
 
+function costAmount(text) {
+  const match = String(text).match(/\d+(?:\.\d+)?/);
+  return match ? Number(match[0]) : null;
+}
+
+// Totals wiki build costs: machines per placement, surface belts per tile, underground belts per pair.
+function buildCostSummary() {
+  const totals = new Map(), unknown = new Map(), tiles = new Map(), pairTiers = new Map();
+  const add = (slug, label, count) => {
+    const cost = allMachines.find(machine => machine.slug === slug)?.tables?.["Build cost"];
+    const amounts = cost?.map(entry => [entry.item, costAmount(entry["amount required"])]);
+    if (!amounts?.length || amounts.some(([, amount]) => amount === null)) {
+      unknown.set(label, (unknown.get(label) || 0) + count);
+      return;
+    }
+    for (const [item, amount] of amounts) totals.set(item, (totals.get(item) || 0) + amount * count);
+  };
+  for (const placement of placements) {
+    const machine = getMachine(placement.slug);
+    add(machine.build_cost_from || machine.slug, machine.name, 1);
+  }
+  for (const belt of belts) {
+    if (belt.kind === "underground") pairTiers.set(belt.tier || 1, (pairTiers.get(belt.tier || 1) || 0) + 1);
+    else tiles.set(belt.tier || 1, (tiles.get(belt.tier || 1) || 0) + belt.cells.length);
+  }
+  for (const [tier, count] of tiles) add(tierInfo(tier).machine_slug, `${tierInfo(tier).name} tile`, count);
+  for (const [tier, count] of pairTiers) add(undergroundInfo(tier).build_cost_from, `Underground Belt Mk${tier} pair`, count);
+  const pairs = [...pairTiers.values()].reduce((sum, count) => sum + count, 0);
+  return { totals, unknown, tiles, pairs, pairTiers };
+}
+
+function updateBuildCost() {
+  const { totals, unknown, tiles, pairs, pairTiers } = buildCostSummary();
+  const key = JSON.stringify([placements.length, [...tiles], [...pairTiers], [...totals], [...unknown]]);
+  if (key === lastBuildCostKey) return;
+  lastBuildCostKey = key;
+  const el = document.getElementById("build-cost");
+  el.replaceChildren();
+  const tileCount = [...tiles.values()].reduce((sum, count) => sum + count, 0);
+  if (!placements.length && !tileCount && !pairs) {
+    el.textContent = "Nothing placed";
+    return;
+  }
+  const summary = document.createElement("div");
+  summary.className = "muted";
+  summary.textContent = [
+    `${placements.length} machine${placements.length === 1 ? "" : "s"}`,
+    tileCount ? `${tileCount} belt tile${tileCount === 1 ? "" : "s"}${tiles.size > 1 || !tiles.has(1)
+      ? ` (${[...tiles].sort(([a], [b]) => a - b).map(([tier, count]) => `Mk${tier} ${count}`).join(", ")})` : ""}` : null,
+    pairs ? `${pairs} underground pair${pairs === 1 ? "" : "s"}${pairTiers.size > 1 || !pairTiers.has(1)
+      ? ` (${[...pairTiers].sort(([a], [b]) => a - b).map(([tier, count]) => `Mk${tier} ${count}`).join(", ")})` : ""}` : null
+  ].filter(Boolean).join(" · ");
+  el.append(summary);
+  const list = document.createElement("ul");
+  for (const [item, amount] of [...totals].sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]))) {
+    const row = document.createElement("li");
+    row.textContent = `${item} ×${amount}`;
+    list.append(row);
+  }
+  if (totals.size) el.append(list);
+  if (unknown.size) {
+    const missing = document.createElement("div");
+    missing.className = "muted";
+    missing.textContent = `Cost unknown: ${[...unknown].map(([label, count]) => `${label} ×${count}`).join(", ")}`;
+    el.append(missing);
+  }
+}
+
+function updateToolButtons() {
+  document.querySelectorAll(".machine-button, .room-button, #select, #belt").forEach(button => {
+    const active = tool.type === "machine" || tool.type === "underground" ? button.dataset.slug === tool.slug
+      : tool.type === "room" ? button.dataset.size === tool.size : button.id === tool.type;
+    button.classList.toggle("active", active);
+    button.setAttribute("aria-pressed", String(active));
+  });
+}
+
 function setTool(value) {
   cancelPointerAction();
   tool = value;
   preview = null;
   selected = null;
   previewRotation = 0;
-  document.querySelectorAll(".machine-button, .room-button, #select, #belt").forEach(button => {
-    const active = value.type === "machine" || value.type === "underground" ? button.dataset.slug === value.slug
-      : value.type === "room" ? button.dataset.size === value.size : button.id === value.type;
-    button.classList.toggle("active", active);
-    button.setAttribute("aria-pressed", String(active));
-  });
+  updateToolButtons();
   updateDetails();
   draw();
 }
@@ -1563,7 +2607,44 @@ function toggleTool(value) {
     (value.type === "room" ? tool.size === value.size : tool.slug === value.slug);
   setTool(active ? { type: "select" } : value);
   statusEl.textContent = active ? "Selection cleared" : value.type === "belt"
-    ? "Drag a belt, or click start then end; Escape cancels (provisional rules)" : "Click to place; press R to rotate";
+    ? "Drag a belt, or click start then end; Escape cancels (provisional rules)"
+    : value.type === "underground" ? `Click the inlet, then the outlet for Underground Belt Mk${drawTier}`
+      : "Click to place; press R to rotate";
+}
+
+function machineButton(machine) {
+  const button = document.createElement("button");
+  button.type = "button";
+  button.className = "machine-button";
+  button.dataset.slug = machine.slug;
+  const fixedRecipe = recipes.find(recipe => recipe.machine === machine.slug && recipe.name === machine.fixed_recipe);
+  button.title = [machine.name, `${machine.footprint_tiles.join("×")} tiles`,
+    machine.capacity_per_min ? `Capacity: ${machine.capacity_per_min}/min (${machine.capacity_confidence || "unverified"})` : null,
+    machine.port_layout?.description, machine.port_layout?.confidence,
+    ...(fixedRecipe?.inputs.map(input => `Consumes ${input.name || input.item}: ${input.per_min}`) || [])
+  ].filter(Boolean).join("\n");
+  const name = document.createElement("span");
+  name.textContent = machine.name;
+  const footprint = document.createElement("small");
+  footprint.textContent = machine.footprint_tiles.join("×");
+  button.append(name, footprint);
+  if (machine.paired_endpoints) {
+    const info = undergroundInfo(drawTier);
+    name.textContent = `${machine.name} Mk${drawTier}`;
+    button.title = `Click the inlet, then the outlet. Straight span up to ${info.max_intervening_tiles} intervening tiles. Capacity ${info.capacity_per_min}/min (${info.confidence}). Escape cancels.`;
+  }
+  button.addEventListener("click", () => toggleTool({ type: machine.paired_endpoints ? "underground" : "machine", slug: machine.slug }));
+  return button;
+}
+
+function updateBeltPalette() {
+  const beltMachines = machines.filter(machine => {
+    if (!machine.port_layout?.ports && !machine.paired_endpoints) return false;
+    const family = beltMachineFamily(machine.slug);
+    return !family || machine.slug === `${family}-mk-${drawTier}`;
+  });
+  beltMachineList.replaceChildren(document.getElementById("belt"), ...beltMachines.map(machineButton));
+  updateToolButtons();
 }
 
 async function loadData() {
@@ -1571,10 +2652,23 @@ async function loadData() {
     fetchJson("data/machines.json"), fetchJson("data/recipes.json"), fetchJson("data/modules.json"), fetchJson("data/rooms.json"),
     fetchJson("data/belts.json")
   ]);
-  if (!Number.isFinite(beltJson.capacity_per_min) || beltJson.capacity_per_min <= 0) {
-    throw new Error("Invalid Mk1 belt capacity");
+  if (!Array.isArray(beltJson.tiers) || !beltJson.tiers.some(item => item.tier === 1) ||
+      beltJson.tiers.some(item => !Number.isInteger(item.tier) || item.tier < 1 ||
+        !Number.isFinite(item.capacity_per_min) || item.capacity_per_min <= 0)) {
+    throw new Error("Invalid belt tiers");
   }
-  beltCapacity = beltJson.capacity_per_min;
+  beltTiers = beltJson.tiers;
+  for (const id of ["belt-tier", "selected-belt-tier"]) {
+    const select = document.getElementById(id);
+    select.replaceChildren(...beltTiers.map(item => {
+      const option = document.createElement("option");
+      option.value = String(item.tier);
+      option.textContent = `${item.name.replace(/ belt$/, "")} (${item.capacity_per_min}/min)`;
+      option.title = item.confidence;
+      return option;
+    }));
+    select.value = String(drawTier);
+  }
   const slugs = { "1x1": "station-1-1", "2x1": "station-2-1", "2x2": "station-2-2-a" };
   for (const [size, slug] of Object.entries(slugs)) {
     const module = moduleJson.modules.find(item => item.slug === slug);
@@ -1589,29 +2683,24 @@ async function loadData() {
       roomTypes[room.slug] = room;
     }
   }
-  machines = machineJson.machines.filter(machine => Array.isArray(machine.footprint_tiles));
+  allMachines = machineJson.machines;
+  machines = allMachines.filter(machine => Array.isArray(machine.footprint_tiles));
   recipes = recipeJson.recipes;
-  machineList.replaceChildren();
-  beltMachineList.replaceChildren();
-  for (const machine of machines) {
-    const button = document.createElement("button");
-    button.type = "button";
-    button.className = "machine-button";
-    button.dataset.slug = machine.slug;
-    const fixedRecipe = recipes.find(recipe => recipe.machine === machine.slug && recipe.name === machine.fixed_recipe);
-    button.title = [machine.name, `${machine.footprint_tiles.join("×")} tiles`,
-      machine.port_layout?.description, machine.port_layout?.confidence,
-      ...(fixedRecipe?.inputs.map(input => `Consumes ${input.name || input.item}: ${input.per_min}`) || [])
-    ].filter(Boolean).join("\n");
-    const name = document.createElement("span");
-    name.textContent = machine.name;
-    const footprint = document.createElement("small");
-    footprint.textContent = machine.footprint_tiles.join("×");
-    button.append(name, footprint);
-    if (machine.paired_endpoints) button.title = "Click the inlet, then the outlet. Straight horizontal/vertical span, up to 6 intervening tiles. Capacity 60/min. Escape cancels.";
-    button.addEventListener("click", () => toggleTool({ type: machine.paired_endpoints ? "underground" : "machine", slug: machine.slug }));
-    (machine.port_layout?.ports || machine.paired_endpoints ? beltMachineList : machineList).append(button);
+  for (const { tier } of beltTiers) {
+    const info = undergroundInfo(tier);
+    if (!info || !Number.isFinite(info.capacity_per_min) || info.capacity_per_min <= 0 ||
+        !Number.isInteger(info.max_intervening_tiles) || info.max_intervening_tiles < 0) {
+      throw new Error(`Missing underground belt data for Mk${tier}`);
+    }
+    for (const family of ["splitter", "belt-balancer"]) {
+      if (!getMachine(`${family}-mk-${tier}`)) throw new Error(`Missing ${family} Mk${tier}`);
+    }
   }
+  machineList.replaceChildren();
+  for (const machine of machines) {
+    if (!machine.port_layout?.ports && !machine.paired_endpoints) machineList.append(machineButton(machine));
+  }
+  updateBeltPalette();
   for (const button of document.querySelectorAll(".room-button")) {
     button.addEventListener("click", () => toggleTool({ type: "room", size: button.dataset.size }));
   }
@@ -1620,12 +2709,22 @@ async function loadData() {
   statusEl.textContent = "Choose a room and place it in the star field";
 }
 
-function serialize() {
+function serializeLevel({ rooms, placements, belts }) {
   return {
-    version: 3,
     rooms: rooms.map(room => ({ ...room })),
     placements: placements.map(p => ({ ...p })),
-    belts: belts.map(belt => ({ id: belt.id, ...(belt.kind ? { kind: belt.kind } : {}), cells: belt.cells.map(cell => ({ ...cell })) }))
+    belts: belts.map(belt => ({ id: belt.id, ...(belt.kind ? { kind: belt.kind } : {}),
+      ...(belt.tier > 1 ? { tier: belt.tier } : {}), cells: belt.cells.map(cell => ({ ...cell })) }))
+  };
+}
+
+function serialize() {
+  if (levels.length === 1 && activeLevelId === 0 && levels[0].name === "Main") {
+    return { version: 3, ...serializeLevel({ rooms, placements, belts }) };
+  }
+  return {
+    version: 4, activeLevel: activeLevelId,
+    levels: projectLevels().map(level => ({ id: level.id, name: level.name, ...serializeLevel(level) }))
   };
 }
 
@@ -1634,7 +2733,7 @@ function validDisabledPorts(owner) {
     Array.isArray(owner.disabledPorts) && owner.disabledPorts.every(key => typeof key === "string");
 }
 
-function restore(state) {
+function validateLevelLayout(state, ids) {
   if (!state || !Array.isArray(state.placements)) throw new Error("Invalid layout");
   let restoredRooms, restoredPlacements;
   if (state.version === 1 && roomTypes[state.station]) {
@@ -1647,7 +2746,6 @@ function restore(state) {
   if (state.version === 3 && !Array.isArray(state.belts)) throw new Error("Invalid belts");
   const restoredBelts = state.version === 3 ? state.belts : [];
 
-  const ids = new Set();
   function validId(id) {
     if (!Number.isSafeInteger(id) || id < 1 || ids.has(id)) return false;
     ids.add(id);
@@ -1656,6 +2754,11 @@ function restore(state) {
   const checkedRooms = [];
   for (const room of restoredRooms) {
     if (room.rotation === undefined) room.rotation = 0;
+    if (room.name !== undefined) {
+      if (typeof room.name !== "string" || room.name.length > ROOM_NAME_MAX) throw new Error("Invalid room name");
+      room.name = cleanRoomName(room.name);
+      if (!room.name) delete room.name;
+    }
     if (!validDisabledPorts(room)) throw new Error("Invalid disabled ports");
     if (!validId(room.id) || !roomTypes[room.size] || !Number.isInteger(room.x) || !Number.isInteger(room.y) ||
         !Number.isInteger(room.rotation) || room.rotation < 0 || room.rotation > 3) throw new Error("Invalid room");
@@ -1664,7 +2767,6 @@ function restore(state) {
         checkedRooms.some(other => roomsOverlap(room, other))) throw new Error("Room outside field or overlapping");
     checkedRooms.push(room);
   }
-  if (!allRoomsConnected(checkedRooms)) throw new Error("Rooms are not connected");
   const checkedPlacements = [];
   for (const p of restoredPlacements) {
     const machine = getMachine(p.slug);
@@ -1684,19 +2786,59 @@ function restore(state) {
   for (const belt of restoredBelts) {
     if (!belt || !validId(belt.id) || !Array.isArray(belt.cells) || belt.cells.length < 1) throw new Error("Invalid belt");
     if (belt.kind !== undefined && belt.kind !== "underground") throw new Error("Invalid belt kind");
+    if (belt.tier !== undefined && (!tierInfo(belt.tier) || belt.kind === "underground" && !undergroundInfo(belt.tier))) {
+      throw new Error("Invalid belt tier");
+    }
     const problem = placedBeltProblem(belt, checkedRooms, checkedPlacements, checkedBelts);
     if (problem) throw new Error(`Invalid belt: ${problem}`);
-    checkedBelts.push({ id: belt.id, ...(belt.kind ? { kind: belt.kind } : {}), cells: belt.cells.map(cell => ({
+    checkedBelts.push({ id: belt.id, ...(belt.kind ? { kind: belt.kind } : {}),
+      ...(belt.tier > 1 ? { tier: belt.tier } : {}), cells: belt.cells.map(cell => ({
       x: cell.x, y: cell.y, ...(cell.direction === undefined ? {} : { direction: cell.direction })
     })) });
   }
+  return { rooms: checkedRooms, placements: checkedPlacements, belts: checkedBelts };
+}
+
+function validateProject(state) {
+  const ids = new Set();
+  let checkedLevels, checkedActive;
+  if (state?.version === 4) {
+    if (!Array.isArray(state.levels) || !state.levels.length) throw new Error("Invalid levels");
+    const levelIds = new Set();
+    checkedLevels = state.levels.map(level => {
+      if (!level || !Number.isSafeInteger(level.id) || levelIds.has(level.id) ||
+          typeof level.name !== "string" || !cleanRoomName(level.name) || level.name.length > ROOM_NAME_MAX) {
+        throw new Error("Invalid level");
+      }
+      levelIds.add(level.id);
+      return { id: level.id, name: level.id === 0 ? "Main" : cleanRoomName(level.name),
+        ...validateLevelLayout({ ...level, version: 3 }, ids) };
+    }).sort((a, b) => a.id - b.id);
+    if (!levelIds.has(state.activeLevel)) throw new Error("Invalid active level");
+    checkedActive = state.activeLevel;
+    const shafts = level => level.rooms.filter(isElevator)
+      .map(room => `${room.x},${room.y},${room.rotation}`).sort().join(";");
+    if (checkedLevels.some(level => shafts(level) !== shafts(checkedLevels[0]))) {
+      throw new Error("Elevators must align on every level");
+    }
+  } else {
+    checkedLevels = [{ id: 0, name: "Main", ...validateLevelLayout(state, ids) }];
+    checkedActive = 0;
+  }
+  if (!connectedLevels(checkedLevels)) throw new Error("Rooms are not connected");
+  return { checkedLevels, checkedActive, checkedNextId: Math.max(0, ...ids) + 1 };
+}
+
+function restore(state) {
+  const { checkedLevels, checkedActive, checkedNextId } = validateProject(state);
   layoutReplacementVersion++;
-  rooms = checkedRooms;
-  placements = checkedPlacements;
-  belts = checkedBelts;
-  nextId = Math.max(0, ...ids) + 1;
-  drag = null;
+  cancelPointerAction();
+  levels = checkedLevels;
+  activeLevelId = checkedActive;
+  ({ rooms, placements, belts } = levels.find(level => level.id === activeLevelId));
+  nextId = checkedNextId;
   setTool({ type: "select" });
+  updateLevelSelector();
   updatePower();
   centerField(rooms[0] || { x: INITIAL_X, y: INITIAL_Y });
 }
@@ -1741,9 +2883,23 @@ function fitLayout() {
 }
 
 function rotateSelected() {
+  if (drag?.type === "room") {
+    const room = rooms.find(item => item.id === drag.id);
+    drag.rotation = ((drag.rotation ?? room.rotation ?? 0) + 1) % 4;
+    if (cursorPoint) {
+      drag.offsetX = cursorPoint.x - drag.x;
+      drag.offsetY = cursorPoint.y - drag.y;
+    }
+    drag.moved = true;
+    const plan = updateRoomDrag(cursorPoint || { x: drag.x + drag.offsetX, y: drag.y + drag.offsetY });
+    statusEl.textContent = plan.problem ? `Cannot rotate room: ${plan.problem}`
+      : `Release to rotate room to ${drag.rotation * 90}°`;
+    draw();
+    return;
+  }
   if (drag) return;
   if (undergroundStart) { statusEl.textContent = "Choose the outlet to set underground direction"; return; }
-  if (cursorPoint) {
+  if (cursorPoint && tool.type !== "room") {
     const belt = beltDraft || beltAt(cursorPoint.x, cursorPoint.y) ||
       (tool.type === "belt" && preview?.type === "belt" ? preview : null);
     const index = belt ? belt.cells.findIndex(cell => cell.x === cursorPoint.x && cell.y === cursorPoint.y) : -1;
@@ -1766,19 +2922,17 @@ function rotateSelected() {
   } else if (selected?.type === "room") {
     const room = rooms.find(item => item.id === selected.id);
     const rotated = { ...room, rotation: ((room.rotation || 0) + 1) % 4 };
-    const remaining = rooms.filter(item => item.id !== room.id);
-    const rotatedRooms = rooms.map(item => item.id === room.id ? rotated : item);
-    if (canAddRoom(rotated, remaining) && allRoomsConnected(rotatedRooms) &&
-        placements.every(p => canPlace(getMachine(p.slug), p.x, p.y, p.rotation, p.id, rotatedRooms)) &&
-        belts.every(belt => !placedBeltProblem(belt, rotatedRooms, placements, []))) {
-      room.rotation = rotated.rotation;
+    const plan = roomMovePlan(room, room.x, room.y, rotated.rotation);
+    if (!plan.problem) {
+      applyRoomMovePlan(plan);
       statusEl.textContent = "Room rotated";
     } else statusEl.textContent = "Cannot rotate room: it would overlap, disconnect rooms, or block machines or belts";
   } else if (tool.type === "machine" || tool.type === "room") {
     previewRotation = (previewRotation + 1) % 4;
     if (preview?.type === "machine") preview.placement.rotation = previewRotation;
     if (preview?.type === "room") preview.room.rotation = previewRotation;
-    statusEl.textContent = `Placement rotation: ${previewRotation * 90}°`;
+    if (tool.type === "room" && cursorPoint) updatePreview(cursorPoint);
+    statusEl.textContent = `${tool.type === "room" ? "Room" : "Placement"} rotation: ${previewRotation * 90}°`;
   } else statusEl.textContent = "Select a room or machine to rotate";
   updateDetails();
   draw();
@@ -1787,6 +2941,25 @@ function rotateSelected() {
 document.getElementById("zoom-out").addEventListener("click", () => setZoom(zoom - ZOOM_STEP));
 document.getElementById("zoom-in").addEventListener("click", () => setZoom(zoom + ZOOM_STEP));
 document.getElementById("zoom-reset").addEventListener("click", fitLayout);
+document.getElementById("level-select").addEventListener("change", event => {
+  switchLevel(Number(event.target.value));
+  if (isoMode) { drawIsometric(); statusEl.textContent = "Station view (read-only): click a level to edit it"; }
+});
+document.getElementById("level-add").addEventListener("click", () => {
+  addLevel();
+  if (isoMode) drawIsometric();
+});
+document.getElementById("level-add-below").addEventListener("click", () => {
+  addLevel(-1);
+  if (isoMode) drawIsometric();
+});
+document.getElementById("iso-toggle").addEventListener("click", () => setIsometric(!isoMode));
+document.getElementById("iso-turn").addEventListener("click", () => { isoTurn = (isoTurn + 1) % 4; drawIsometric(); });
+document.getElementById("iso-spacing").addEventListener("input", event => {
+  isoSpacing = Math.max(0, Math.min(40, Number(event.target.value) || 0));
+  drawIsometric();
+});
+document.getElementById("iso-fade").addEventListener("change", event => { isoFade = event.target.checked; drawIsometric(); });
 canvasWrap.addEventListener("wheel", event => {
   if (!event.ctrlKey && !event.metaKey) return;
   event.preventDefault();
@@ -1795,8 +2968,61 @@ canvasWrap.addEventListener("wheel", event => {
 document.getElementById("select").addEventListener("click", () => setTool({ type: "select" }));
 document.getElementById("belt").addEventListener("click", () => toggleTool({ type: "belt" }));
 document.getElementById("rotate").addEventListener("click", rotateSelected);
+document.getElementById("belt-tier").addEventListener("change", event => {
+  const tier = Number(event.target.value);
+  if (!tierInfo(tier) || !undergroundInfo(tier) || drag) {
+    event.target.value = String(drawTier);
+    statusEl.textContent = drag ? "Finish or cancel moving before changing tier" : "Invalid belt tier";
+    return;
+  }
+  const cancelledUnderground = tier !== drawTier && Boolean(undergroundStart);
+  if (cancelledUnderground) {
+    cancelPointerAction();
+    preview = null;
+  }
+  drawTier = tier;
+  const family = tool.type === "machine" && beltMachineFamily(tool.slug);
+  if (family) {
+    tool.slug = `${family}-mk-${tier}`;
+    if (preview?.type === "machine") preview.placement.slug = tool.slug;
+  }
+  if (!beltDraft && preview?.type === "belt") preview.tier = tier;
+  updateBeltPalette();
+  draw();
+  const info = tool.type === "underground" ? undergroundInfo(tier) : tierInfo(tier);
+  statusEl.textContent = `Belt tools set to Mk${tier} (${info.capacity_per_min}/min${tool.type === "underground" ? `; ${info.confidence}` : ""})` +
+    (cancelledUnderground ? "; unfinished underground pair cancelled" : beltDraft ? "; current belt keeps its tier" : "");
+});
+document.getElementById("selected-belt-tier").addEventListener("change", event => {
+  const belt = selected?.type === "belt" && belts.find(item => item.id === selected.id);
+  if (!belt) { statusEl.textContent = "Select a belt to change its tier"; return; }
+  const tier = Number(event.target.value);
+  if (!tierInfo(tier) || belt.kind === "underground" && !undergroundInfo(tier)) {
+    event.target.value = String(belt.tier || 1);
+    statusEl.textContent = "Invalid belt tier";
+    return;
+  }
+  if (belt.kind === "underground") {
+    const problem = undergroundProblem(belt.cells, rooms, placements, belts.filter(item => item.id !== belt.id), tier);
+    if (problem) {
+      event.target.value = String(belt.tier || 1);
+      statusEl.textContent = `Cannot change underground tier: ${problem}`;
+      return;
+    }
+  }
+  if (tier > 1) belt.tier = tier; else delete belt.tier;
+  updateDetails();
+  draw();
+  statusEl.textContent = belt.kind === "underground"
+    ? `Underground Belt changed to Mk${tier} (${beltCapacityOf(belt)}/min; ${undergroundInfo(tier).confidence})`
+    : `Belt changed to ${tierInfo(tier).name} (${tierInfo(tier).capacity_per_min}/min)`;
+});
 window.addEventListener("keydown", event => {
-  if (document.getElementById("export-dialog").open) return;
+  if (document.getElementById("export-dialog").open || roomNameDialog.open || roomImportDialog.open) return;
+  if (isoMode) {
+    if (event.key === "Escape") setIsometric(false);
+    return;
+  }
   if ((event.key === "Delete" || event.key === "Backspace") &&
       !event.ctrlKey && !event.metaKey && !event.altKey && selected &&
       !event.target?.isContentEditable &&
@@ -1852,6 +3078,7 @@ function deleteBeltTile() {
     { cells: belt.cells.slice(index + 1), start: index + 1 }
   ].filter(part => part.cells.length).map(part => ({
     id: belt.id,
+    ...(belt.tier ? { tier: belt.tier } : {}),
     cells: part.cells.map((cell, i) => {
       const direction = beltDirection(belt.cells, part.start + i);
       return direction === beltDirection(part.cells, i) ? cell : { ...cell, direction };
@@ -1867,28 +3094,39 @@ function deleteBeltTile() {
   statusEl.textContent = "Belt tile removed";
 }
 
+function roomRemovalPlan(room) {
+  const candidates = projectLevels().map(level => ({
+    ...level, rooms: level.rooms.filter(other => other.id !== room.id && !sameShaft(room, other))
+  }));
+  const blocked = candidates.find(level => level.placements.some(p =>
+    !canPlace(getMachine(p.slug), p.x, p.y, p.rotation, p.id, level.rooms, level.placements, level.belts)) ||
+      level.belts.some(belt => placedBeltProblem(belt, level.rooms, level.placements, [])));
+  if (blocked) return { occupied: true, problem: `Cannot remove room: it supports machines or belts on ${blocked.name}.` };
+  if (!connectedLevels(candidates)) return { problem: "Cannot remove room: it connects other rooms." };
+  return { candidates };
+}
+
 function deleteSelected() {
-  if (drag || beltDraft || undergroundStart) { statusEl.textContent = "Finish or cancel drawing or moving first"; return; }
-  if (!selected) { statusEl.textContent = "Select a room, machine, or belt first"; return; }
+  if (drag || beltDraft || undergroundStart) { statusEl.textContent = "Finish or cancel drawing or moving first"; return false; }
+  if (!selected) { statusEl.textContent = "Select a room, machine, or belt first"; return false; }
   if (selected.type === "machine") {
     placements = placements.filter(p => p.id !== selected.id);
   } else if (selected.type === "belt") {
     belts = belts.filter(belt => belt.id !== selected.id);
   } else {
-    const remaining = rooms.filter(room => room.id !== selected.id);
-    if (!allRoomsConnected(remaining) || placements.some(p =>
-      !canPlace(getMachine(p.slug), p.x, p.y, p.rotation, p.id, remaining)) ||
-        belts.some(belt => placedBeltProblem(belt, remaining, placements, []))) {
-      statusEl.textContent = "Cannot remove room: it supports machines or belts, or connects other rooms";
-      return;
-    }
-    rooms = remaining;
+    const room = rooms.find(item => item.id === selected.id);
+    if (!room) { statusEl.textContent = "Select a room first"; return false; }
+    const { candidates, problem } = roomRemovalPlan(room);
+    if (problem) { statusEl.textContent = problem; return false; }
+    levels = candidates;
+    rooms = candidates.find(level => level.id === activeLevelId).rooms;
   }
   selected = null;
   updateDetails();
   updatePower();
   draw();
   statusEl.textContent = "Selection deleted";
+  return true;
 }
 document.getElementById("delete").addEventListener("click", deleteSelected);
 document.getElementById("clear").addEventListener("click", () => {
@@ -1896,21 +3134,22 @@ document.getElementById("clear").addEventListener("click", () => {
   rooms = [];
   placements = [];
   belts = [];
+  levels = [{ id: 0, name: "Main", rooms, placements, belts }];
+  activeLevelId = 0;
   setTool({ type: "select" });
+  updateLevelSelector();
   updatePower();
   statusEl.textContent = "Layout cleared";
 });
-document.getElementById("save").addEventListener("click", () => {
+document.getElementById("reset").addEventListener("click", async () => {
+  const version = layoutReplacementVersion;
   try {
-    localStorage.setItem("main-sequence-layout", JSON.stringify(serialize()));
-    statusEl.textContent = "Layout saved locally";
-  } catch (error) { statusEl.textContent = `Save failed: ${error.message}`; }
-});
-document.getElementById("load").addEventListener("click", () => {
-  try {
-    restore(JSON.parse(localStorage.getItem("main-sequence-layout")));
-    statusEl.textContent = "Local layout loaded";
-  } catch (error) { statusEl.textContent = `Load failed: ${error.message}`; }
+    const state = await fetchJson("data/default-layout.json");
+    if (version !== layoutReplacementVersion) return;
+    restore(state);
+    fitLayout();
+    statusEl.textContent = "Layout reset: Dock above Station 1x1 above Control Center";
+  } catch (error) { statusEl.textContent = `Reset failed: ${error.message}`; }
 });
 const exampleSelect = document.getElementById("example-select");
 const exampleDirectoryApi = "https://api.github.com/repos/bremonline/main-sequence-layout/contents/examples?ref=main";
@@ -2003,6 +3242,223 @@ exampleSelect.addEventListener("change", async event => {
     event.target.disabled = false;
   }
 });
+const roomNameDialog = document.getElementById("room-name-dialog");
+const roomNameInput = document.getElementById("room-name-input");
+const roomNameDelete = document.getElementById("room-name-delete");
+const roomNameDeleteStatus = document.getElementById("room-name-delete-status");
+let namingRoomId = null;
+function openRoomNameDialog(room) {
+  namingRoomId = room.id;
+  selected = { type: "room", id: room.id };
+  roomNameInput.value = room.name || "";
+  const { occupied, problem } = roomRemovalPlan(room);
+  const elevator = isElevator(room);
+  roomNameDelete.textContent = elevator ? "Delete elevator" : "Delete room";
+  roomNameDelete.hidden = Boolean(occupied);
+  roomNameDelete.disabled = Boolean(problem);
+  roomNameDeleteStatus.textContent = problem || (elevator ? "Deleting this elevator removes its shaft from every level." : "");
+  roomNameDeleteStatus.hidden = !roomNameDeleteStatus.textContent;
+  roomNameDialog.returnValue = "";
+  updateDetails();
+  draw();
+  roomNameDialog.showModal();
+  roomNameInput.select();
+}
+document.getElementById("room-name-cancel").addEventListener("click", () => roomNameDialog.close());
+roomNameDelete.addEventListener("click", () => {
+  if (selected?.type !== "room" || selected.id !== namingRoomId) {
+    roomNameDeleteStatus.textContent = "This room is no longer selected.";
+  } else if (deleteSelected()) {
+    roomNameDialog.close("delete");
+    return;
+  } else roomNameDeleteStatus.textContent = statusEl.textContent;
+  roomNameDeleteStatus.hidden = false;
+});
+document.getElementById("room-name-form").addEventListener("submit", event => {
+  event.preventDefault();
+  const room = rooms.find(item => item.id === namingRoomId);
+  if (room) {
+    const name = cleanRoomName(roomNameInput.value);
+    if (name) room.name = name; else delete room.name;
+    statusEl.textContent = name ? `Room named “${name}”` : "Room name removed";
+    updateDetails();
+    draw();
+  }
+  roomNameDialog.close("save");
+});
+roomNameDialog.addEventListener("close", () => { namingRoomId = null; });
+function downloadJson(filename, data) {
+  const blob = new Blob([JSON.stringify(data, null, 2)], { type: "application/json" });
+  const url = URL.createObjectURL(blob);
+  const link = document.createElement("a");
+  link.href = url;
+  link.download = filename;
+  link.click();
+  setTimeout(() => URL.revokeObjectURL(url), 1000);
+}
+
+function selectedRoom() {
+  return selected?.type === "room" ? rooms.find(room => room.id === selected.id) : null;
+}
+
+function roomImportTarget() {
+  const room = selectedRoom();
+  if (!room) throw new Error("Select a room to replace");
+  if (drag || beltDraft || undergroundStart) throw new Error("Finish or cancel drawing or moving first");
+  return { roomId: room.id, levelId: activeLevelId, version: layoutReplacementVersion, layout: JSON.stringify(serialize()) };
+}
+
+function checkRoomImportTarget(target) {
+  if (!target || target.levelId !== activeLevelId || target.roomId !== selectedRoom()?.id ||
+      target.version !== layoutReplacementVersion || target.layout !== JSON.stringify(serialize())) {
+    throw new Error("Room import cancelled: the selection or layout changed");
+  }
+  if (drag || beltDraft || undergroundStart) throw new Error("Finish or cancel drawing or moving first");
+}
+
+function roomImportPlan(target, template) {
+  checkRoomImportTarget(target);
+  const room = selectedRoom();
+  const contents = roomContents(room);
+  if (contents.skipped) throw new Error("Move or remove machines and belts crossing the room boundary before importing");
+  const imported = templateAt(template, room.x, room.y);
+  let newId = nextId;
+  const removedPlacements = new Set(contents.placements.map(p => p.id));
+  const removedBelts = new Set(contents.belts.map(belt => belt.id));
+  const candidateLevels = projectLevels().map(level => {
+    if (level.id === activeLevelId) {
+      return {
+        ...level,
+        rooms: level.rooms.map(other => other.id === room.id ? { ...imported.room, id: room.id } : other),
+        placements: [...level.placements.filter(p => !removedPlacements.has(p.id)),
+          ...imported.placements.map(p => ({ ...p, id: newId++ }))],
+        belts: [...level.belts.filter(belt => !removedBelts.has(belt.id)),
+          ...imported.belts.map(belt => ({ ...belt, id: newId++ }))]
+      };
+    }
+    const shaft = isElevator(room) && level.rooms.find(other => sameShaft(room, other));
+    if (!isElevator(imported.room)) {
+      return shaft ? { ...level, rooms: level.rooms.filter(other => other !== shaft) } : level;
+    }
+    const station = !shaft && level.rooms.find(other => other.size === "1x1" && other.x === room.x && other.y === room.y);
+    if (station) {
+      const otherContents = roomContents(station, level.placements, level.belts);
+      if (otherContents.placements.length || otherContents.belts.length || otherContents.skipped) {
+        throw new Error(`Station 1×1 on ${level.name} is not empty: remove its machines and belts first`);
+      }
+    }
+    const replaced = shaft || station;
+    const elevator = { size: imported.room.size, rotation: imported.room.rotation, x: room.x, y: room.y,
+      id: replaced?.id ?? newId++, ...(replaced?.name ? { name: replaced.name } : {}) };
+    return { ...level, rooms: replaced
+      ? level.rooms.map(other => other === replaced ? elevator : other) : [...level.rooms, elevator] };
+  });
+  const state = { version: 4, activeLevel: activeLevelId, levels: candidateLevels };
+  validateProject(state);
+  return { state, machines: contents.placements.length, belts: contents.belts.length };
+}
+
+function applyRoomImport(target, template) {
+  const { state } = roomImportPlan(target, template);
+  const { scrollLeft, scrollTop } = canvasWrap;
+  restore(state);
+  canvasWrap.scrollLeft = scrollLeft;
+  canvasWrap.scrollTop = scrollTop;
+  selected = { type: "room", id: target.roomId };
+  updateDetails();
+  draw();
+  statusEl.textContent = `Room replaced with “${template.name}”`;
+}
+
+const roomImportDialog = document.getElementById("room-import-dialog");
+let roomFileTarget = null;
+let pendingRoomImport = null;
+let roomImportLoading = false;
+
+// Lets the browser paint the loading state before slow synchronous validation/redraw.
+function nextPaint() {
+  return new Promise(resolve => typeof requestAnimationFrame === "function"
+    ? requestAnimationFrame(() => setTimeout(resolve, 0)) : resolve());
+}
+
+function showRoomImportDialog(mode, message, title = "Importing room…") {
+  roomImportLoading = mode === "loading";
+  document.getElementById("room-import-title").textContent =
+    roomImportLoading ? title : "Replace occupied room?";
+  document.getElementById("room-import-warning").textContent = message;
+  document.getElementById("room-import-actions").hidden = roomImportLoading;
+  document.getElementById("room-import-spinner").hidden = !roomImportLoading;
+  roomImportDialog.setAttribute("aria-busy", String(roomImportLoading));
+  if (roomImportLoading) statusEl.textContent = message;
+  if (!roomImportDialog.open) {
+    roomImportDialog.returnValue = "";
+    roomImportDialog.showModal();
+  }
+}
+
+async function finishRoomImport(target, template) {
+  showRoomImportDialog("loading", `Loading “${template.name}” into the selected room…`);
+  await nextPaint();
+  applyRoomImport(target, template);
+  roomImportDialog.close("replace");
+}
+
+function failRoomImport(error) {
+  if (roomImportDialog.open) roomImportDialog.close("failed");
+  statusEl.textContent = `Room import failed: ${error.message}`;
+}
+
+document.getElementById("room-export").addEventListener("click", () => {
+  const room = selectedRoom();
+  if (!room) { statusEl.textContent = "Select a room to export it"; return; }
+  const name = room.name || roomTypes[room.size].name || `Station ${room.size}`;
+  const { template, skipped } = roomTemplate(room, name);
+  const filename = `${name.replace(/[^\w-]+/g, "-").replace(/^-+|-+$/g, "").toLowerCase() || "room"}.room.json`;
+  downloadJson(filename, template);
+  statusEl.textContent = `Room exported as ${filename}` +
+    (skipped ? `; ${skipped} item${skipped === 1 ? "" : "s"} crossing the room edge not included` : "");
+});
+document.getElementById("room-import").addEventListener("click", () => {
+  try {
+    roomFileTarget = roomImportTarget();
+    document.getElementById("room-import-file").click();
+  } catch (error) { statusEl.textContent = `Room import failed: ${error.message}`; }
+});
+document.getElementById("room-import-file").addEventListener("change", async event => {
+  const file = event.target.files[0];
+  if (!file) return;
+  const target = roomFileTarget;
+  roomFileTarget = null;
+  event.target.value = "";
+  showRoomImportDialog("loading", `Loading “${file.name}”…`);
+  try {
+    const template = parseRoomTemplate(JSON.parse(await file.text()));
+    await nextPaint();
+    const plan = roomImportPlan(target, template);
+    if (plan.machines || plan.belts) {
+      pendingRoomImport = { target, template };
+      showRoomImportDialog("confirm",
+        `Replace the selected room with “${template.name}”? This removes its ${plan.machines} machine(s) and ${plan.belts} belt route(s). This cannot be undone.`);
+    } else await finishRoomImport(target, template);
+  } catch (error) { failRoomImport(error); }
+});
+document.getElementById("room-import-cancel").addEventListener("click", () => roomImportDialog.close());
+roomImportDialog.addEventListener("cancel", event => { if (roomImportLoading) event.preventDefault(); });
+roomImportDialog.addEventListener("close", () => {
+  if (!["replace", "failed"].includes(roomImportDialog.returnValue)) statusEl.textContent = "Room import cancelled";
+  roomImportLoading = false;
+  pendingRoomImport = null;
+});
+document.getElementById("room-import-form").addEventListener("submit", async event => {
+  event.preventDefault();
+  const pending = pendingRoomImport;
+  pendingRoomImport = null;
+  try {
+    if (!pending) throw new Error("No room import is pending");
+    await finishRoomImport(pending.target, pending.template);
+  } catch (error) { failRoomImport(error); }
+});
+
 const exportDialog = document.getElementById("export-dialog");
 const exportFilename = document.getElementById("export-filename");
 document.getElementById("export").addEventListener("click", () => {
@@ -2045,11 +3501,18 @@ document.getElementById("import").addEventListener("click", () => document.getEl
 document.getElementById("import-file").addEventListener("change", async event => {
   const file = event.target.files[0];
   if (!file) return;
-  try {
-    restore(JSON.parse(await file.text()));
-    statusEl.textContent = "Layout imported";
-  } catch (error) { statusEl.textContent = `Import failed: ${error.message}`; }
   event.target.value = "";
+  showRoomImportDialog("loading", `Loading “${file.name}”…`, "Importing layout…");
+  try {
+    const state = JSON.parse(await file.text());
+    await nextPaint();
+    restore(state);
+    roomImportDialog.close("replace");
+    statusEl.textContent = "Layout imported";
+  } catch (error) {
+    if (roomImportDialog.open) roomImportDialog.close("failed");
+    statusEl.textContent = `Import failed: ${error.message}`;
+  }
 });
 document.getElementById("share").addEventListener("click", async () => {
   history.replaceState(null, "", `#layout=${projectHash()}`);

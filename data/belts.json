@@ -1,8 +1,32 @@
 {
-  "name": "Mk1 belt",
-  "capacity_per_min": 60,
-  "source": "user statement 2026-11-24",
-  "source_version": "EA",
-  "confidence": "unverified",
-  "note": "Provisional capacity: player thinks Mk1 is 60/min. Higher tiers are faster; their capacities are unknown."
+  "tiers": [
+    {
+      "tier": 1,
+      "name": "Mk1 belt",
+      "machine_slug": "conveyor-belt-mk-1",
+      "capacity_per_min": 60,
+      "source": "user statement 2026-11-24; restated 2026-11-30",
+      "source_version": "EA",
+      "confidence": "confirmed by user"
+    },
+    {
+      "tier": 2,
+      "name": "Mk2 belt",
+      "machine_slug": "conveyor-belt-mk-2",
+      "capacity_per_min": 120,
+      "source": "user statement 2026-11-30",
+      "source_version": "EA",
+      "confidence": "confirmed by user"
+    },
+    {
+      "tier": 3,
+      "name": "Mk3 belt",
+      "machine_slug": "conveyor-belt-mk-3",
+      "capacity_per_min": 180,
+      "source": "user statement 2026-11-30",
+      "source_version": "EA",
+      "confidence": "confirmed by user"
+    }
+  ],
+  "note": "Build cost per belt tile comes from the machine_slug record in machines.json (wiki, unverified)."
 }

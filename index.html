@@ -4,7 +4,7 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>Main Sequence Layout Builder</title>
-  <link rel="stylesheet" href="styles.css?v=examples">
+  <link rel="stylesheet" href="styles.css?v=import-spinner">
 </head>
 <body>
   <header>
@@ -16,7 +16,8 @@
         <button id="zoom-in" type="button" aria-label="Zoom in">+</button>
         <button id="zoom-reset" type="button" title="Fit and center the entire layout">Fit layout</button>
       </div>
-      <button id="clear" type="button">Clear</button>
+      <button id="clear" type="button" title="Clear the entire project, including every level">Clear</button>
+      <button id="reset" type="button" title="Replace the project with the starter Dock, Station 1×1 and Control Center">Reset</button>
     </div>
   </header>
 
@@ -25,23 +26,46 @@
       <h2 title="Choose a room and click the star field. Additional rooms must touch at matching openings. Scroll to explore.">Rooms</h2>
       <div id="room-list" class="palette-list">
         <button type="button" class="room-button" data-size="1x1">Station 1×1</button>
-        <button type="button" class="room-button" data-size="2x1">Station 2×1 <small>(inferred)</small></button>
+        <button type="button" class="room-button" data-size="2x1">Station 2×1</button>
         <button type="button" class="room-button" data-size="2x2">Station 2×2 A</button>
-        <button type="button" class="room-button" data-size="dock">Dock <small>(inferred)</small></button>
-        <button type="button" class="room-button" data-size="control-center">Control Center <small>(inferred)</small></button>
+        <button type="button" class="room-button" data-size="elevator" title="Click empty space to place an elevator, or click an empty Station 1×1 to replace it. Shafts stay aligned on every level. Only outer-edge openings are buildable.">Elevator 1×1</button>
+        <button type="button" class="room-button" data-size="dock">Dock</button>
+        <button type="button" class="room-button" data-size="spaceport" title="Dock-sized, unbuildable spaceport with an extra crane and no belt ports.">Spaceport</button>
+        <button type="button" class="room-button" data-size="spaceport-expansion" title="8×16 reservation. Extends either end of the Spaceport's dock for longer ships, leaving the ship area clear. Cannot attach to station rooms.">Spaceport Expansion</button>
+        <button type="button" class="room-button" data-size="mining-drones-mk-1" title="Two centered belt ports; dock-sized placement is provisional. Top-down appearance is estimated from the reference image.">Mining Drones Mk1</button>
+        <button type="button" class="room-button" data-size="mining-drones-mk-2" title="Same provisional placement as Mk1, with a longer visible body. Two centered belt ports.">Mining Drones Mk2</button>
+        <button type="button" class="room-button" data-size="control-center">Control Center</button>
       </div>
       <h2 title="Select a machine, then click a usable tile. Drag placed machines to move them.">Machines</h2>
       <div id="machine-list" class="palette-list"></div>
-      <h2 title="At 200% zoom, belt arrows become rates in items/min. Grey is below target, green equal, red over capacity; amber or ? means unknown. Machine inputs are capped at recipe demand.">Belts</h2>
-      <button id="belt" type="button" aria-pressed="false" title="Drag, or click to start and click to end. Start on/beside an endpoint to extend; end into another belt to merge. Click the same tile twice for one tile. Hover and press R to turn a tile or X to remove it. No crossings. Escape cancels. Belt rules are provisional.">Draw belt</button>
-      <h2 title="Click a port to turn it on (green) or off (red); triangles point out for outputs and in for inputs. Splitters share flow evenly among connected outputs, capped at demand, and redirect overflow to outputs with remaining demand. Rotate to turn the port roles.">Belt machines</h2>
-      <div id="belt-machine-list" class="palette-list"></div>
-      <button id="select" type="button">Select / move</button>
+      <h2 title="Surface and underground belts, splitters and Belt Balancers (mergers). Click a port to toggle it; splitters share flow among connected outputs.">Belts</h2>
+      <div class="tier-control">
+        <label for="belt-tier" title="Select the tier for all belt tools. Mk2 and Mk3 underground speeds and spans are provisional.">Tier for belt tools</label>
+        <select id="belt-tier"></select>
+      </div>
+      <div id="belt-machine-list" class="palette-list">
+        <button id="belt" type="button" aria-pressed="false" title="Drag, or click to start and click to end. Start on/beside an endpoint to extend; end into another belt to merge. Click the same tile twice for one tile. Hover and press R to turn a tile or X to remove it. No crossings. Escape cancels. Belt rules are provisional.">Draw belt</button>
+      </div>
+      <button id="select" type="button" title="Drag a room by its floor or wall to move it with its contents. Surface belts crossing its boundary split.">Select / move</button>
       <button id="rotate" type="button">Rotate selected (R)</button>
       <button id="delete" type="button">Delete selected</button>
     </aside>
 
     <section class="workspace panel">
+      <div class="level-controls">
+        <label for="level-select">Level</label>
+        <select id="level-select" aria-label="Level"><option value="0">Main</option></select>
+        <button id="level-add" type="button" title="Add above the highest level, with matching elevator shafts">Add above</button>
+        <button id="level-add-below" type="button" title="Add below the lowest level, with matching elevator shafts">Add below</button>
+        <button id="iso-toggle" type="button" aria-pressed="false" title="Read-only isometric view of every level stacked. Click a level to edit it.">Station view</button>
+        <span id="iso-controls" class="iso-controls" hidden>
+          <button id="iso-turn" type="button" title="Turn the station view 90°">Turn view</button>
+          <label for="iso-spacing">Floor spacing</label>
+          <input id="iso-spacing" type="range" min="0" max="40" step="2" value="0">
+          <label><input id="iso-fade" type="checkbox"> Fade other levels</label>
+        </span>
+      </div>
+      <div id="iso-wrap" class="iso-wrap" hidden><svg id="iso-view" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="Isometric station view"></svg></div>
       <div class="canvas-wrap">
         <div class="layout-stage">
           <canvas id="layout-canvas" aria-label="Station layout canvas"></canvas>
@@ -58,14 +82,18 @@
         <label for="recipe-select">Assigned recipe</label>
         <select id="recipe-select"></select>
       </div>
-      <h2>Power</h2>
+      <div id="belt-tier-control" class="tier-control" hidden>
+        <label for="selected-belt-tier">Belt tier</label>
+        <select id="selected-belt-tier"></select>
+      </div>
+      <h2 title="Power for the selected level">Power (this level)</h2>
       <div id="power-total">0 MW</div>
+      <h2 title="Sum of wiki build costs (unverified) on the selected level: machines, surface belt tiles and underground belt pairs.">Build cost (this level)</h2>
+      <div id="build-cost">Nothing placed</div>
       <h2>Recipes</h2>
       <div id="recipe-list">Place a machine to view recipes.</div>
       <h2>Project</h2>
       <div class="actions">
-        <button id="save" type="button">Save</button>
-        <button id="load" type="button">Load</button>
         <div class="examples-control">
           <label for="example-select">Examples</label>
           <select id="example-select" disabled>
@@ -77,6 +105,12 @@
         <button id="share" type="button">Copy share link</button>
       </div>
       <input id="import-file" type="file" accept="application/json" hidden>
+      <h2 title="Import or export the selected room with its machines, recipes, port states and belts.">Room files</h2>
+      <div class="actions">
+        <button id="room-export" type="button" title="Download the selected room as a .room.json file" disabled>Export room</button>
+        <button id="room-import" type="button" title="Replace the selected room with a .room.json file" disabled>Import room</button>
+      </div>
+      <input id="room-import-file" type="file" accept="application/json" hidden>
     </aside>
   </main>
 
@@ -93,6 +127,33 @@
     </form>
   </dialog>
 
-  <script src="app.js?v=examples"></script>
+  <dialog id="room-name-dialog" class="modal" aria-labelledby="room-name-title">
+    <form id="room-name-form">
+      <h2 id="room-name-title">Name room</h2>
+      <label for="room-name-input">Room name</label>
+      <input id="room-name-input" type="text" maxlength="40" placeholder="e.g. Hull plating">
+      <p class="hint">Shown as a light watermark beneath machines. Leave blank to remove.</p>
+      <p id="room-name-delete-status" class="hint" role="status" hidden></p>
+      <div class="actions">
+        <button id="room-name-delete" type="button" hidden>Delete room</button>
+        <button id="room-name-cancel" type="button">Cancel</button>
+        <button type="submit">Save name</button>
+      </div>
+    </form>
+  </dialog>
+
+  <dialog id="room-import-dialog" aria-labelledby="room-import-title">
+    <form id="room-import-form">
+      <h2 id="room-import-title">Replace occupied room?</h2>
+      <div id="room-import-spinner" class="spinner" aria-hidden="true" hidden></div>
+      <p id="room-import-warning" role="status"></p>
+      <div id="room-import-actions" class="actions">
+        <button id="room-import-cancel" type="button" autofocus>Cancel</button>
+        <button type="submit">Replace room</button>
+      </div>
+    </form>
+  </dialog>
+
+  <script src="app.js?v=import-spinner"></script>
 </body>
 </html>
