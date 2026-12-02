@@ -2697,35 +2697,44 @@ test("room imports keep elevator shafts aligned and preserve other levels' suppo
   assert.equal(run("JSON.stringify(serialize())"), before);
 });
 
-test("spaceport expansions snap to lateral half-block slots in every orientation and cannot orphan", async () => {
+test("spaceport expansions snap to full-block dock-end slots, chain, and cannot orphan", async () => {
   const { run, pointer } = await app();
   for (let rotation = 0; rotation < 4; rotation++) {
     run(`restore({version:3,rooms:[{id:1,size:"spaceport",x:48,y:32,rotation:${rotation}}],placements:[],belts:[]});
       setTool({type:"room",size:"spaceport-expansion"})`);
-    const sites = rotation % 2 ? [[48, 24], [48, 48]] : [[40, 32], [64, 32]];
+    const sites = rotation % 2 ? [[48, 16], [48, 48], [48, 0], [48, 64]] : [[32, 32], [64, 32], [16, 32], [80, 32]];
     for (const [x, y] of sites) {
       pointer("pointerdown", x + 1, y + 1);
-      assert.equal(run(`rooms.some(room=>isSpaceportExpansion(room)&&room.x===${x}&&room.y===${y})`), true);
+      assert.equal(run(`rooms.some(room=>isSpaceportExpansion(room)&&room.x===${x}&&room.y===${y}&&room.rotation===${rotation})`), true);
     }
-    assert.equal(run("rooms.length"), 3);
-    assert.equal(run("rooms.slice(1).every(room=>roomsConnect(rooms[0],room))"), true);
+    assert.equal(run("rooms.length"), 5);
+    assert.equal(run("rooms.slice(1,3).every(room=>roomsConnect(rooms[0],room))"), true);
+    assert.equal(run("roomsConnect(rooms[1],rooms[3])&&roomsConnect(rooms[2],rooms[4])"), true);
     assert.equal(run("roomsConnect(rooms[1],rooms[2])"), false);
     assert.equal(run("canPlace(getMachine('container'),52,36)"), false);
-    assert.equal(run("canPlace(getMachine('container'),rooms[1].x+2,rooms[1].y+2)"), false);
+    assert.equal(run("canPlace(getMachine('container'),rooms[3].x+2,rooms[3].y+2)"), false);
     const before = run("JSON.stringify(serialize())");
     run("restore(serialize())");
     assert.equal(run("JSON.stringify(serialize())"), before);
-    run('selected={type:"room",id:1};deleteSelected()');
-    assert.equal(run("JSON.stringify(serialize())"), before);
+    for (const target of ["1", "rooms[1].id"]) {
+      run(`selected={type:"room",id:${target}};deleteSelected()`);
+      assert.equal(run("JSON.stringify(serialize())"), before);
+    }
+    run('selected={type:"room",id:rooms[3].id};deleteSelected()');
+    assert.equal(run("rooms.length"), 4);
   }
-  assert.throws(() => run('restore({version:3,rooms:[{id:1,size:"spaceport-expansion",x:40,y:32}],placements:[],belts:[]})'), /not connected/);
-  assert.equal(run('roomsConnect({size:"spaceport-expansion",x:40,y:32},{size:"1x1",x:48,y:32})'), false);
+  assert.throws(() => run('restore({version:3,rooms:[{id:1,size:"spaceport-expansion",x:32,y:32}],placements:[],belts:[]})'), /not connected/);
+  assert.throws(() => run(`restore({version:3,rooms:[{id:1,size:"spaceport-expansion",x:32,y:32},
+    {id:2,size:"spaceport-expansion",x:48,y:32}],placements:[],belts:[]})`), /not connected/);
+  assert.throws(() => run(`restore({version:3,rooms:[{id:1,size:"spaceport",x:48,y:32},
+    {id:2,size:"spaceport-expansion",x:32,y:32,rotation:2}],placements:[],belts:[]})`), /not connected/);
+  assert.equal(run('roomsConnect({size:"spaceport-expansion",x:32,y:32},{size:"1x1",x:48,y:32})'), false);
 });
 
-test("spaceports show their extra crane and half-width expansions in both views without belt ports", async () => {
+test("spaceports show their extra crane and expansions in both views without belt ports", async () => {
   const { run } = await app();
   run(`restore({version:3,rooms:[{id:1,size:"spaceport",x:48,y:32},
-    {id:2,size:"spaceport-expansion",x:40,y:32}],placements:[],belts:[]});
+    {id:2,size:"spaceport-expansion",x:32,y:32}],placements:[],belts:[]});
     globalThis.nodes=node=>[node,...node.children.flatMap(nodes)]`);
   for (const source of ["symbols", "isoView"]) {
     run(source === "symbols" ? "draw()" : "setIsometric(true)");
@@ -2738,7 +2747,7 @@ test("spaceports show their extra crane and half-width expansions in both views 
 test("spaceport expansions continue the full-width port dock and leave the ship area clear", async () => {
   const { run } = await app();
   run(`restore({version:3,rooms:[{id:1,size:"spaceport",x:48,y:32},
-    {id:2,size:"spaceport-expansion",x:40,y:32},
+    {id:2,size:"spaceport-expansion",x:32,y:32},
     {id:3,size:"spaceport-expansion",x:64,y:32}],placements:[],belts:[]});
     globalThis.nodes=node=>[node,...node.children.flatMap(nodes)];
     globalThis.referenceDock=document.createElementNS("http://www.w3.org/2000/svg","g");
@@ -2767,7 +2776,7 @@ test("spaceport expansions continue the full-width port dock and leave the ship 
     const expansion = topOutline(id);
     assert.equal(Math.min(...expansion.map(([, y]) => y)), 33);
     assert.equal(Math.max(...expansion.map(([, y]) => y)), 36.5);
-    assert.equal(Math.max(...expansion.map(([x]) => x)) - Math.min(...expansion.map(([x]) => x)), 8);
+    assert.equal(Math.max(...expansion.map(([x]) => x)) - Math.min(...expansion.map(([x]) => x)), 16);
   }
 });
 

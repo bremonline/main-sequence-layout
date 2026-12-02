@@ -130,12 +130,14 @@ reference screenshot; Mk2 has a longer visible body. Both currently use the dock
 Mining output rates remain unknown.
 
 **Spaceport** is a dock-sized, unbuildable room with a ship and an extra crane,
-but no belt ports. **Spaceport Expansion** is an unbuildable 8×16 module that
-snaps to either lateral side of a Spaceport (and follows its orientation).
+but no belt ports. **Spaceport Expansion** is an unbuildable 16×16 module that
+snaps to either dock end of a Spaceport or of another expansion, so expansions can
+be chained (each follows the Spaceport's orientation).
 The port-side dock spans the full 16-tile width; expansions extend that dock
 alongside longer ships, leaving the ship illustration and surrounding area clear.
-Expansions cannot attach directly to station rooms or to other expansions.
-The Spaceport cannot be removed while expansions depend on it.
+Expansions cannot attach to station rooms, and every chain must lead back to a
+Spaceport: neither the Spaceport nor a middle expansion can be removed while
+expansions further out depend on it.
 
 Double-click a room (with **Select / move** or a room tool active) to name it, for
 sketching the station at a high level before placing machines. The name is drawn

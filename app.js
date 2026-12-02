@@ -117,9 +117,10 @@ function sameShaft(a, b) { return isElevator(a) && isElevator(b) && a.x === b.x 
 
 function isSpaceportExpansion(room) { return roomTypes[room.size]?.kind === "spaceport-expansion"; }
 
+// Expansions chain: a Spaceport and every expansion offer a slot at each end of their dock.
 function spaceportExpansionSites(roomList = rooms) {
   const [width] = roomTypes["spaceport-expansion"].dimensions;
-  return roomList.filter(room => roomTypes[room.size].kind === "spaceport").flatMap(room => {
+  return roomList.filter(room => ["spaceport", "spaceport-expansion"].includes(roomTypes[room.size].kind)).flatMap(room => {
     const [w, h] = dimensions(room);
     return (room.rotation || 0) % 2
       ? [-width, h].map(offset => ({ size: "spaceport-expansion", x: room.x, y: room.y + offset, rotation: room.rotation || 0 }))
@@ -127,10 +128,17 @@ function spaceportExpansionSites(roomList = rooms) {
   });
 }
 
+function expansionsAnchored(roomList) {
+  const reached = roomList.filter(room => roomTypes[room.size].kind === "spaceport");
+  for (const current of reached) for (const room of roomList) {
+    if (isSpaceportExpansion(room) && !reached.includes(room) && roomsConnect(current, room)) reached.push(room);
+  }
+  return roomList.every(room => !isSpaceportExpansion(room) || reached.includes(room));
+}
+
 // Each level stays connected, either directly or through aligned elevator shafts.
 function connectedLevels(levelList) {
-  if (levelList.some(level => level.rooms.some(room => isSpaceportExpansion(room) &&
-      !level.rooms.some(other => roomsConnect(room, other))))) return false;
+  if (levelList.some(level => !expansionsAnchored(level.rooms))) return false;
   const nodes = levelList.flatMap(level => level.rooms.map(room => ({ level: level.id, room })));
   const components = new Map();
   for (const node of nodes) {
@@ -185,7 +193,7 @@ function roomPlacementPlan(room, { replaceStations = false } = {}) {
   }
   if (!connectedLevels(candidates)) {
     return { problem: isSpaceportExpansion(room)
-      ? "Spaceport expansion must attach to a lateral side of a Spaceport"
+      ? "Spaceport expansion must attach to a dock end of a Spaceport or another expansion"
       : "Room must connect at matching openings, directly or through elevators" };
   }
   return { replacements };
@@ -308,7 +316,7 @@ function roomsConnect(a, b) {
     const parent = expansion === a ? b : a;
     const [w, h] = dimensions(expansion);
     return spaceportExpansionSites([parent]).some(site => site.x === expansion.x && site.y === expansion.y &&
-      dimensions(site)[0] === w && dimensions(site)[1] === h);
+      dimensions(site)[0] === w && dimensions(site)[1] === h && site.rotation === (expansion.rotation || 0));
   }
   const [aw, ah] = dimensions(a), [bw, bh] = dimensions(b);
   if (a.x + aw === b.x || b.x + bw === a.x) {
@@ -1482,7 +1490,7 @@ const SPACEPORT_OUTLINE = [
   ...DOCK_OUTLINE.slice(7, 19), [0.4, 4.5], [0, 4], [0, 1.5], [0.4, 1], [5, 1]
 ];
 const SPACEPORT_EXPANSION_OUTLINE = [
-  [0, 1.5], [0.4, 1], [7.6, 1], [8, 1.5], [8, 4], [7.6, 4.5],
+  [0, 1.5], [0.4, 1], [15.6, 1], [16, 1.5], [16, 4], [15.6, 4.5],
   [0.4, 4.5], [0, 4]
 ];
 
@@ -1570,9 +1578,9 @@ function drawSpaceportDetails(type, group, transform) {
   if (!expansion) drawDockDetails(group, transform, 14.8);
   const port = svgNode("g", { transform, "data-symbol": type.kind }, group);
   if (expansion) {
-    svgNode("rect", { x: 0.6, y: 1.5, width: 6.8, height: 2.7, rx: 0.3,
+    svgNode("rect", { x: 0.6, y: 1.5, width: 14.8, height: 2.7, rx: 0.3,
       fill: "#3e5967", stroke: "#9bb6c3", "stroke-width": 0.12, "data-symbol": "port-deck" }, port);
-    svgNode("path", { d: "M0 2 H8 M0 3.7 H8",
+    svgNode("path", { d: "M0 2 H16 M0 3.7 H16",
       fill: "none", stroke: "#88aebd", "stroke-width": 0.12 }, port);
   } else {
     const crane = svgNode("g", { "data-symbol": "spaceport-crane" }, port);

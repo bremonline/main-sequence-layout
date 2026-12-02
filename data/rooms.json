@@ -43,12 +43,12 @@
       "name": "Spaceport Expansion",
       "slug": "spaceport-expansion",
       "kind": "spaceport-expansion",
-      "dimensions": [8, 16],
+      "dimensions": [16, 16],
       "buildable": false,
       "source": "user statement and geometry confirmation 2026-12-02",
       "source_version": "user confirmation 2026-12-02",
       "confidence": "confirmed (NEW)",
-      "geometry_note": "Half-block-wide reservation attaching only to either lateral side of a Spaceport, not to station rooms. Extends the port-side dock for longer ships, leaving the ship area clear. Rotates with the attachment orientation. No belt ports; illustration is estimated."
+      "geometry_note": "Full-block (16x16) reservation attaching to either dock end of a Spaceport or of another expansion (chains), not to station rooms. Extends the port-side dock for longer ships, leaving the ship area clear. Rotates with the attachment orientation. No belt ports; illustration is estimated."
     },
     {
       "name": "Mining Drones Mk1",

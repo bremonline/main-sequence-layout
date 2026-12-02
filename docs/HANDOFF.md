@@ -23,8 +23,9 @@ Goal: a static, GitHub Pages layout builder for the game Main Sequence (Early Ac
   Records live in data/rooms.json with inferred confidence. Rates are unknown.
   Dock-style port handling is shared by rooms with a `ports` array.
 - Spaceport is a 16x16 unbuildable dock-like room with an extra crane, a north
-  station entrance and no belt ports. Spaceport Expansion is 8x16 and attaches
-  only to either lateral side of a Spaceport, not to stations or other expansions.
+  station entrance and no belt ports. Spaceport Expansion is 16x16 and attaches
+  to either dock end of a Spaceport or another expansion (chains must reach a
+  Spaceport, `expansionsAnchored`), never to stations; orientation must match.
   Dimensions and attachment are user-confirmed (2026-12-02); artwork is estimated.
   The port-side dock spans the full 16-tile width. Expansions continue that dock
   for longer ships, not the ship platform; their 8x16 reservations stay unchanged.
@@ -237,7 +238,7 @@ Control Center use their projected top-down silhouettes and deck details, includ
 room rotation. Mining Drones bays use rounded hulls and drone details shared with
 the top-down drawing; Mk2 retains its longer hull from room data.
 Station view shows rooms only (no machines or belts); elevator shafts span adjacent levels.
-Spaceports and their half-width expansions also use shaped slabs; the Spaceport's
+Spaceports and their expansions also use shaped slabs; the Spaceport's
 ship and crane are shared between the top-down and isometric renderers.
 Painter order is level by level, then by isometric depth within a level. Editing
 keys are ignored while it is open; clicking a level switches to it in the editor.
